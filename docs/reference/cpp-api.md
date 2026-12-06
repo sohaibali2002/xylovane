@@ -251,12 +251,20 @@ completion counting. Contracts and cost model: [thread pool reference](thread-po
 `make_ema_cross_program`, `make_rsi_program`. Flat, allocation-free strategy
 programs for sweeps. Rule semantics: [strategy AST reference](strategy-ast.md).
 
+0.4.0 adds `AstSeriesSource` and `AstStrategy::bind_series` (a strategy can bind
+indicator columns computed elsewhere instead of allocating its own, and
+`series_count()` reports how many it bound) plus `compute_indicator_column`, the
+one implementation shared by a strategy's `on_start` and the sweep cache.
+
 ## `sweep.hpp`
 
 `SweepAxis`, `SweepSpec`, `SweepPoint`, `SweepReport`, `run_sweep`,
 `run_sweep_range`, `sweep_score`, `annotate_stability`, `WalkForwardSpec`,
-`WalkForwardWindow`, `WalkForwardReport`, `run_walk_forward`. Grid search and
+`WalkForwardWindow`, `WalkForwardReport`, `run_walk_forward`, and 0.4.0's
+`IndicatorKey`, `IndicatorCache`, `collect_indicator_keys`. Grid search and
 rolling walk-forward on the pool: [sweep reference](sweep-and-walk-forward.md).
+`run_sweep_range` takes an optional `const IndicatorCache*` so walk-forward can
+build one cache for all its windows.
 
 ## `validation.hpp`
 

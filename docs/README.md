@@ -13,6 +13,7 @@ interop boundary.
 |---|---|---|
 | [tutorials/quickstart.md](tutorials/quickstart.md) | Tutorial | How do I build it and get a dataset in five minutes? |
 | [how-to/build-and-test.md](how-to/build-and-test.md) | How-to | Which build options exist, and how do I verify a change? |
+| [how-to/apple-silicon-app.md](how-to/apple-silicon-app.md) | How-to | How do I build the Swift package, the xcframework and the SwiftUI/Metal app? |
 | [how-to/backtest.md](how-to/backtest.md) | How-to | How do I run a backtest and read every line of the report? |
 | [how-to/sweep-and-validate.md](how-to/sweep-and-validate.md) | How-to | How do I sweep parameters and read the statistics honestly? |
 | [how-to/write-a-strategy.md](how-to/write-a-strategy.md) | How-to | How do I implement and run my own strategy? |

@@ -6,8 +6,8 @@ needs. It follows rules that make it importable with Swift 6 C++ interop: no
 templates, no `std::string`, no `std::span`, no exceptions crossing the
 boundary, and every failure reported as a `Status` plus a thread-local message.
 
-Module name for `import`: `XylovaneBridge` (from
-`include/xylovane_bridge/module.modulemap`). Functions and types live in
+Module name for `import`: `CXylovaneBridge` (from `include/module.modulemap`;
+it was `XylovaneBridge` in 0.3.0). Functions and types live in
 `namespace xylovane_bridge`.
 
 ## `Status`
@@ -125,6 +125,42 @@ Phase 6 adds an async sweep path to the boundary. One backtest is synchronous
 
 Pointers returned by `sweep_best_equity_curve` stay valid until the next
 `sweep_start`. `SweepEntry::deflated_sharpe` is filled for the best entry only.
+
+### Strategy programs (0.4.0)
+
+The app builds strategies as data and hands them over whole.
+
+```cpp
+struct AstNodeView  { int32 op, lhs, rhs, period; double constant; };
+struct AstProgramView {
+  int32 node_count;                // 0...64
+  int32 rules[4];                  // entry node per rule, or -1
+  AstNodeView nodes[64];           // operands must reference earlier nodes
+};
+struct AstRunConfig { /* allocation, cash, costs, allow_short, latency, seed */ };
+```
+
+| Function | Contract |
+|---|---|
+| `ast_run(handle, AstRunConfig*, AstProgramView*, BacktestSummary*)` | Blocking run of a program. Replaces the curve behind `backtest_equity_curve` and the data behind `backtest_validate`. Returns `invalid_argument` for a malformed program, `unsupported` when the run itself did not complete. |
+| `ast_program_valid(AstProgramView*)` | Same checks without running. |
+| `ast_series_limit()` | Indicator columns the engine binds per program (12). |
+| `ast_node_limit()`, `ast_no_node()` | Program capacity (64) and the "no operand" wire value (-1). |
+| `ast_operator_arity(op)` | 0 for leaves and indicators, 1 for `logic_not`, 2 for everything else, -1 for an unknown number. |
+
+`AstOperator` numbers every operator the engine understands; `EngineBridge.cpp`
+`static_assert`s the mirror against `xylovane::AstOp`, so inserting an operator
+in the engine breaks the bridge build instead of silently changing what the app
+runs. `-1` is the wire value for "no operand"; the copy step translates it to the
+engine's internal marker.
+
+| Sweep accessor | Contract |
+|---|---|
+| `sweep_used_indicator_cache()` | 1 when the last sweep built a shared column cache. |
+| `sweep_cached_series()`, `sweep_cached_bytes()` | Columns held and memory used, or 0 without a cache. |
+
+`SweepConfig::indicator_cache` (`0`/`1`) selects the cache; it defaults to 0 in
+the CLI because the cache measured slower than recomputing on x86_64.
 
 ## Linking
 

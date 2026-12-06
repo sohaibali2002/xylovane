@@ -250,6 +250,24 @@ for a demo strategy with no edge, and it is printed next to the Sharpe so the
 best-of-grid figure cannot be read as one. Exit code `130` means the sweep was
 cancelled before finishing.
 
+### Indicator cache switches (0.4.0)
+
+| Flag | Effect |
+|---|---|
+| `--indicator-cache` | build one shared cache of the grid's distinct EMA columns before running, instead of computing them per combination |
+| `--compare-cache` | run the same grid twice (cached, then per-combination), print both wall times, the speedup and whether the results are bit-identical; exits `3` if they differ |
+
+Both are off by default because the cache was measured, not assumed: on 200,000
+bars and 696 combinations it was **2-3 % slower** than recomputing, and the
+results were bit-identical. `--compare-cache` exists so that claim can be
+re-checked on other hardware (Apple Silicon in particular) instead of taken on
+trust. The report line is either
+
+```
+indicators : 53 shared columns (80.9 MB, built in 0.048 s)
+indicators : computed per combination (no shared cache)
+```
+
 ## `walk-forward`
 
 Optimises the grid on each in-sample window and trades the next holdout window

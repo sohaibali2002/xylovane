@@ -9,6 +9,92 @@ version (`v1`) recorded in every dataset header.
 Nothing yet. Add a line here for a change that is committed but not released,
 then move it under the version heading when the version is cut.
 
+## 0.4.0 — 2026-12-06
+
+Swift 6 package, SwiftUI/Metal app, and the sweep indicator cache the 0.3.0
+changelog listed as missing. The on-disk format is unchanged (`v1`).
+
+### Added
+
+- **Shared indicator cache for sweeps** (`IndicatorCache` in `sweep.hpp` /
+  `sweep.cpp`): each distinct `(operator, period)` column a grid needs is
+  computed once on the pool, in batches of one per worker, into 64-byte-aligned
+  storage that is never zero-filled; combinations bind those spans read-only via
+  `AstStrategy::bind_series(AstSeriesSource)`. `compute_indicator_column` is now
+  the single implementation used by both a strategy's `on_start` and the cache,
+  so cached and uncached columns cannot drift apart. Walk-forward builds one
+  cache for all windows. `SweepSpec::cache_indicators` and
+  `--indicator-cache` / `--compare-cache` control it.
+- **`ast_run` on the bridge**: `AstProgramView` (a flat 64-node program with its
+  four rule slots), `AstRunConfig`, `ast_program_valid`, `ast_series_limit`,
+  `ast_node_limit`, `ast_no_node`, `ast_operator_arity`, plus
+  `sweep_used_indicator_cache` / `sweep_cached_series` / `sweep_cached_bytes`.
+  The `AstOperator` mirror is static_assert-checked against the engine enum.
+- **`Package.swift`** (Swift tools 6.0, macOS 14, iOS 17): `CXylovaneBridge`
+  compiles the engine's own sources as a C++ target; `XylovaneKit` is the Swift
+  wrapper; `XylovaneApp` is added only on macOS. Package-level C++20 is set for
+  the clang importer, with `-std=c++23` for the target.
+- **`XylovaneKit`**: datasets (open, generate, zero-copy column views),
+  `StrategyProgram` builder with the engine's rails (64 nodes, 12 indicator
+  columns, backwards-only operands), `run`/`validate`, `EquityCurve` as
+  `UnsafeBufferPointer` views, sweeps with `AsyncStream` progress,
+  `SweepOutcome` and a normalised heatmap value per cell.
+- **`scripts/build_xcframework.sh`**: macos-arm64 + ios-arm64 static slices
+  folded with `xcodebuild -create-xcframework`; refuses to run off macOS.
+- **`app/XylovaneApp`**: SwiftUI (macOS 14 / iOS 17) with four screens - dataset
+  quick launch, condition builder with debounced runs, results, sweep dashboard
+  with a Canvas heatmap and stability/DSR badges - and a Metal chart that
+  decimates the curve to per-pixel min/max in a compute kernel and draws at
+  120 Hz. XcodeGen spec in `app/XylovaneApp/project.yml`.
+- **Documentation**: `how-to/apple-silicon-app.md`, and updates to the README,
+  CLI, bridge, sweep and Swift how-to pages.
+
+### Changed
+
+- The Swift module is `CXylovaneBridge` (was `XylovaneBridge`), and its module
+  map moved to `include/module.modulemap`, where SwiftPM looks for it. Swift
+  code writes `import CXylovaneBridge` and reaches the C++ declarations through
+  their `xylovane_bridge` namespace.
+- `bridge_version()` reports 0.4.0; `PROJECT_VERSION` is 0.4.0.
+- `xylovane_cli sweep` accepts its switches in the last argument position; the
+  whole-value guard used to reject a trailing `--long-only`.
+
+### Verified
+
+- Linux x86_64, GCC 13: Release + LTO build clean; **35,668 checks in 100 cases,
+  0 failed**, under `-DXYLOVANE_WARNINGS_AS_ERRORS=ON` and with ASan + UBSan.
+  New coverage: cache columns byte-equal to direct computation, cached vs
+  uncached sweeps bit-identical, bound strategy trades identically, key
+  deduplication, and the first bridge tests (open, generate, `ast_run` matching
+  the engine's EMA-cross run, forward-reference refusal, operator arity, sweep
+  cache reporting).
+- Swift 6.0.3 on Linux x86_64: `swift build` of `CXylovaneBridge` and
+  `XylovaneKit` clean, `swift test` **11 tests, 0 failures** - dataset round
+  trip, program rails, deterministic runs, zero-copy curve, validation, sweep
+  with and without the shared cache, progress stream.
+- Cache A/B on 200,000 bars, 696 combinations, 4 threads: shared 1.34 s,
+  per-combination 1.30 s, results bit-identical. The cache is therefore **not**
+  a speed-up on this workload and is off by default (see limitations).
+
+### Known limitations
+
+- The cache loses about 2-3 % on EMA-cross grids: indicators are cheap next to
+  the event loop, and a lane's own columns stay in L2 while shared columns are
+  re-read from memory. It is kept for measurement and for strategies with many
+  indicator nodes, not advertised as faster.
+- `Package.swift` uses `-std=c++23` as an unsafe flag, so the package is usable
+  locally or through the xcframework, not as a remote SwiftPM dependency.
+- The SwiftUI/Metal app has never been built: there is no macOS or Xcode in this
+  environment, and on Linux only `swiftc -parse` runs over its sources. Only the
+  kit and the C++ it calls are covered by tests.
+- `scripts/build_xcframework.sh` and `app/XylovaneApp/project.yml` are unrun for
+  the same reason; both say so in their own comments.
+- Metal on iOS has no 64-bit floats, so the chart converts the curve to Float
+  once per run, and the y axis fits the whole curve rather than the visible
+  window.
+- Apple Silicon performance is still unmeasured: there is no Apple hardware
+  here, so no `-mcpu=native` numbers exist.
+
 ## 0.3.0 — 2026-12-06
 
 Parallelism, parameter search and statistics. The on-disk format is unchanged

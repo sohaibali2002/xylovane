@@ -1,5 +1,10 @@
 build/
 build-*/
+# Swift package and app artefacts
+.build/
+.swiftpm/
+dist/
+*.xcodeproj/
 *.xylovane
 *.xylovane.tmp.*
 .DS_Store

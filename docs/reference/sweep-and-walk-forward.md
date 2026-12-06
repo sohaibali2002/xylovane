@@ -80,6 +80,37 @@ A window with no tradeable point is still recorded, with `ok == false`, so a gap
 is visible rather than silently skipped. A dataset shorter than one
 train+holdout pair returns an empty report.
 
+## Shared indicator cache
+
+A grid of `fast x slow` EMA pairs only ever uses `fast + slow` distinct EMA
+columns, but without a cache every combination allocates and computes its own
+two. `IndicatorCache` (`sweep.hpp`) computes each distinct `(op, period)` column
+once, in batches of one job per worker so that Bollinger temporaries do not
+multiply with the number of columns, into 64-byte-aligned storage that is never
+zero-filled. `AstStrategy::bind_series` then hands the columns over, and a
+combination's `on_start` binds `const double*` instead of allocating.
+
+Cached and uncached runs come from the same function
+(`compute_indicator_column`), and `tests/test_sweep.cpp` pins them byte-for-byte:
+`cached.metrics == plain.metrics` for every cell of a 16-cell grid.
+
+**It is not faster here, and it says so.** Measured on 200,000 synthetic bars,
+a 16 x 44-period grid (696 combinations) at 4 threads:
+
+```
+indicators : 53 shared columns (80.9 MB, built in 0.048 s)
+cache A/B  : shared 1.340 s, per-combination 1.299 s, speedup 0.97x
+cache A/B  : results bit-identical
+```
+
+The reason is arithmetic, not tuning: an EMA pass over 200,000 bars is a few
+percent of the event loop that follows it, a lane's own two columns stay in L2
+because they are written and read in the same run, and the shared cache forces
+those reads out to memory instead. `SweepSpec::cache_indicators` therefore
+defaults to `false`, `--indicator-cache` turns it on, and `--compare-cache`
+re-measures it. On Apple Silicon the balance may differ; that has not been
+measured.
+
 ## What these numbers do not say
 
 A sweep on one dataset is a search, and its best result is the maximum of N

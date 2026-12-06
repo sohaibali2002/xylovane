@@ -27,14 +27,25 @@ On macOS/arm64 this produces `build/libxylovane_bridge.dylib`.
 3. Set *C++ and Objective-C Interoperability* to `C++ / Objective-C++`.
 4. Set the C++ language standard to C++23.
 
-The module map at `include/xylovane_bridge/module.modulemap` declares
-`module XylovaneBridge { header "XylovaneBridge.h"; … }`, which is what makes
-`import XylovaneBridge` work.
+The module map at `include/module.modulemap` declares
+`module CXylovaneBridge { header "xylovane_bridge/XylovaneBridge.h"; … }`, which
+is what makes `import CXylovaneBridge` work. It sits at the root of `include/`
+because that is where both SwiftPM and Xcode look for it.
+
+Swift code that wants a dataset without touching the C++ boundary should use the
+`XylovaneKit` target of the package instead: `XylovaneDataset`,
+`StrategyProgram`, `run`, `validate` and `runSweep` are documented in
+[apple-silicon-app.md](apple-silicon-app.md). The declarations below remain the
+underlying surface.
+
+The 0.3.0 module name was `XylovaneBridge`; it was renamed to `CXylovaneBridge`
+in 0.4.0 so the module, the SwiftPM target and the xcframework all share one
+name. Declarations are still reached through the `xylovane_bridge` namespace.
 
 ## 3. Open a dataset
 
 ```swift
-import XylovaneBridge
+import CXylovaneBridge
 
 var handle = DatasetHandle(impl: nil)
 let status = open_dataset("/tmp/bars.xylovane", &handle)
@@ -89,14 +100,19 @@ using `count * stride_bytes` and `.storageModeShared` on unified memory, and the
 GPU reads the same pages the CPU read — no copy. Dispose the buffer before
 calling `close_dataset`.
 
-**Not verified:** the Metal upload path has not been run; there is no renderer
-in this repository yet.
+The app ships this path in `app/XylovaneApp/Sources/Metal/EquityChart.swift`:
+it copies a run's curve to `Float` once (iOS Metal has no 64-bit floats), then a
+compute kernel reduces the visible window to one min/max pair per screen column
+per frame.
+
+**Not verified:** neither the upload path nor the renderer has been compiled or
+run — that needs macOS and Xcode, which the checks here do not have.
 
 ## If something fails
 
 | Symptom | Likely cause |
 |---|---|
-| `import XylovaneBridge` not found | `include/` missing from Header Search Paths, or interop not enabled |
+| `import CXylovaneBridge` not found | `include/` missing from Header Search Paths, or interop not enabled |
 | Undefined symbols at link time | dylib not added to the target, or an arm64/x86_64 mismatch with the app |
 | `open_dataset` returns `corrupt` | File truncated by a killed write — regenerate it; completed writes are atomic |
 | `open_dataset` returns `unsupported` | Dataset written by a newer format version |

@@ -130,6 +130,48 @@ void AstProgram::rule(AstRule slot, std::uint8_t node) noexcept {
   if (index < kAstRuleCount) rules[index] = node;
 }
 
+// ---------------------------------------------------------- indicators ----
+bool compute_indicator_column(AstOp op, std::size_t period,
+                              std::span<const double> close,
+                              std::span<const double> high,
+                              std::span<const double> low,
+                              std::span<double> out, ArenaAllocator& scratch) {
+  if (!is_indicator(op) || period == 0 || out.empty()) return false;
+  if (close.size() != out.size()) return false;
+
+  switch (op) {
+    case AstOp::ema:
+      return ema(close, period, out);
+    case AstOp::sma:
+    case AstOp::boll_mid:
+      return sma(close, period, out);
+    case AstOp::stddev:
+      return rolling_stddev(close, period, out);
+    case AstOp::rsi:
+      return rsi(close, period, out);
+    case AstOp::atr:
+      // ATR needs bar high/low; on a tick dataset those columns do not exist
+      // and the caller refuses rather than inventing them.
+      return !high.empty() && !low.empty() && atr(high, low, close, period, out);
+    case AstOp::boll_upper:
+    case AstOp::boll_lower: {
+      std::span<double> spread = scratch.allocate_array<double>(out.size());
+      if (spread.empty()) return false;
+      // The band is written as mid on the first pass and shifted in place, so
+      // one temporary is enough for both calls.
+      if (!sma(close, period, out)) return false;
+      if (!rolling_stddev(close, period, spread)) return false;
+      const double sign = op == AstOp::boll_upper ? 1.0 : -1.0;
+      for (std::size_t r = 0; r < out.size(); ++r) {
+        out[r] += sign * kBollingerK * spread[r];
+      }
+      return true;
+    }
+    default:
+      return false;  // not an indicator op
+  }
+}
+
 // ---------------------------------------------------------- strategy ------
 void AstStrategy::on_start(StrategyContext& context) {
   ready_ = false;
@@ -161,54 +203,22 @@ void AstStrategy::on_start(StrategyContext& context) {
     if (!is_indicator(node.op)) continue;
     if (series_count_ >= kMaxAstSeries) return;
 
-    std::span<double> out = arena.allocate_array<double>(rows_);
-    if (out.empty()) return;  // arena exhausted: the run will fail loudly
-    const std::size_t period = node.period;
-    bool ok = true;
-
-    switch (node.op) {
-      case AstOp::ema:
-        ok = ema(close_, period, out);
-        break;
-      case AstOp::sma:
-      case AstOp::boll_mid:
-        ok = sma(close_, period, out);
-        break;
-      case AstOp::stddev:
-        ok = rolling_stddev(close_, period, out);
-        break;
-      case AstOp::rsi:
-        ok = rsi(close_, period, out);
-        break;
-      case AstOp::atr:
-        // ATR needs bar high/low; on a tick dataset those columns do not
-        // exist and the strategy refuses to start rather than inventing them.
-        ok = !high_.empty() && atr(high_, low_, close_, period, out);
-        break;
-      case AstOp::boll_upper:
-      case AstOp::boll_lower: {
-        std::span<double> middle = arena.allocate_array<double>(rows_);
-        std::span<double> spread = arena.allocate_array<double>(rows_);
-        if (middle.empty() || spread.empty()) return;
-        const bool bands = sma(close_, period, middle) &&
-                           rolling_stddev(close_, period, spread);
-        if (bands) {
-          const double sign = node.op == AstOp::boll_upper ? 1.0 : -1.0;
-          for (std::size_t r = 0; r < rows_; ++r) {
-            out[r] = middle[r] + sign * kBollingerK * spread[r];
-          }
-        }
-        ok = bands;
-        break;
+    // A shared cache (a sweep hands every combination the same one) answers
+    // first. A column of the wrong length is not that dataset's column, so it
+    // is ignored rather than trusted.
+    std::span<const double> column = series_source_.find(node.op, node.period);
+    if (column.size() != rows_) {
+      std::span<double> out = arena.allocate_array<double>(rows_);
+      if (out.empty()) return;  // arena exhausted: the run will fail loudly
+      if (!compute_indicator_column(node.op, node.period, close_, high_, low_,
+                                    out, arena)) {
+        return;
       }
-      default:
-        ok = false;  // not an indicator op
-        break;
+      column = out;
     }
-    if (!ok) return;
 
     series_for_node_[i] = static_cast<std::uint8_t>(series_count_);
-    series_[series_count_] = out.data();
+    series_[series_count_] = column.data();
     ++series_count_;
   }
 

@@ -4,12 +4,12 @@ Xylovane is a C++23 engine for quantitative backtesting, written for Apple
 Silicon (arm64 macOS) and built to be driven by a SwiftUI / Metal desktop front
 end through a C++ interoperability boundary.
 
-**Status: 0.3.0 — search and statistics.** On top of the 0.2.0 engine core there
-is now a persistent work-stealing pool, a flat strategy expression tree, grid
-sweeps and walk-forward over the pool, and a validation layer (deflated Sharpe,
-block bootstrap) that states how much of a result is selection. There is still
-no UI, no Swift package and no Apple Silicon measurement, and the market model is
-deliberately simple — see
+**Status: 0.4.0 — Swift package and app.** On top of the 0.3.0 engine there is a
+Swift 6 package (`Package.swift`), an idiomatic `XylovaneKit` wrapper, a shared
+sweep indicator cache, and a multiplatform SwiftUI app with a 120 Hz Metal
+chart (`app/XylovaneApp`). The app has not been built in Xcode here, and there
+is still no Apple Silicon measurement; the market model is deliberately simple —
+see
 [docs/explanation/execution-model.md](docs/explanation/execution-model.md) for
 what is and is not simulated. A grid's best Sharpe on this data is not evidence
 of an edge, and the CLI prints the deflated figure next to it for that reason.
@@ -225,25 +225,48 @@ a specification. Run-to-run variation of a few percent is normal.
 ## Repository layout
 
 ```
+Package.swift              Swift 6 package: CXylovaneBridge, XylovaneKit, app
 include/xylovane/          public C++ headers (format, store, generator,
                            indicators, engine, portfolio, strategies, memory)
-include/xylovane_bridge/   Swift-importable header + module.modulemap
+include/module.modulemap   CXylovaneBridge module for Swift (and Xcode)
+include/xylovane_bridge/   Swift-importable header
 src/                       store, generator, CRC32C, indicators, engine,
                            portfolio
 bridge/                    Swift interop shim
 benchmarks/                xylovane_cli
-tests/                     verification suite
+tests/                     verification suite (C++ and the bridge)
+Sources/XylovaneKit/       Swift wrapper: datasets, programs, runs, sweeps
+Tests/XylovaneKitTests/    `swift test` against the real engine
+app/XylovaneApp/           SwiftUI + Metal app and its XcodeGen spec
+scripts/                   build_xcframework.sh
 docs/                      tutorials, how-to, reference, explanation
 ```
 
+## Swift quick start
+
+```bash
+swift build            # CXylovaneBridge (C++23) + XylovaneKit
+swift test             # 11 Swift tests running the real engine
+cd app/XylovaneApp && xcodegen generate && open XylovaneApp.xcodeproj
+```
+
+On Apple platforms the package builds the engine from source; on Linux it builds
+the two libraries and skips the app, which needs SwiftUI and Metal. Full detail,
+including the xcframework and what is not verified:
+[docs/how-to/apple-silicon-app.md](docs/how-to/apple-silicon-app.md).
+
 ## What is not here yet
 
-
-- Any Metal/SwiftUI front end, and no `Package.swift` for one.
+- A built and verified app binary: `app/XylovaneApp` and
+  `scripts/build_xcframework.sh` need macOS with Xcode, which this environment
+  does not have. On Linux only `swiftc -parse` runs over the app sources, so
+  treat the first Xcode build as the real test.
+- A faster sweep: the shared indicator cache is implemented and correct (cached
+  and uncached sweeps are bit-identical) but measured 2-3 % *slower* on a
+  200k-bar EMA grid, so `SweepSpec::cache_indicators` defaults to false. The
+  reasoning is in [docs/reference/sweep-and-walk-forward.md](docs/reference/sweep-and-walk-forward.md).
 - Multi-asset and multi-venue runs: the engine matches against one L1 book at a
   time and models no queue position or self-impact.
-- Cached indicator warm-up between sweep combinations: each combination
-  recomputes its series, which dominates a short-window sweep.
 - Apple Silicon measurements. The arm64 paths (`-mcpu=native`, Accelerate,
   NEON, ARM CRC32) are compile-guarded in `include/xylovane/platform.hpp` but
   have not been built or benchmarked on Apple hardware here.

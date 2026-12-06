@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(xylovane
-  VERSION 0.3.0
+  VERSION 0.4.0
   DESCRIPTION "Xylovane: cache-local quantitative backtesting engine"
   LANGUAGES CXX)
 
@@ -179,6 +179,12 @@ if(XYLOVANE_BUILD_TESTS)
     tests/test_validation.cpp
   )
   target_link_libraries(xylovane_tests PRIVATE xylovane xylovane_build_flags)
+  # The bridge is the surface the Swift app trusts; its own tests link the
+  # shared library so the exported C++ boundary is exercised, not recompiled.
+  if(XYLOVANE_BUILD_BRIDGE)
+    target_sources(xylovane_tests PRIVATE tests/test_bridge.cpp)
+    target_link_libraries(xylovane_tests PRIVATE xylovane_bridge)
+  endif()
   add_test(NAME xylovane_tests COMMAND xylovane_tests)
 endif()
 

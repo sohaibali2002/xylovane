@@ -474,6 +474,185 @@ Status backtest_run(const DatasetHandle* handle, const BacktestConfig* config,
   return Status::ok;
 }
 
+// --------------------------------------------------------- programs -------
+
+// The bridge publishes its own operator numbering so Swift never has to guess
+// an engine enum value. These asserts are the contract: if someone inserts an
+// operator in the engine, this file stops compiling instead of the app
+// silently building a different strategy than the one on screen.
+static_assert(static_cast<std::int32_t>(xylovane::AstOp::constant) ==
+                  static_cast<std::int32_t>(AstOperator::constant),
+              "AstOperator mirror is out of date with xylovane::AstOp");
+static_assert(static_cast<std::int32_t>(xylovane::AstOp::price_close) ==
+                  static_cast<std::int32_t>(AstOperator::price_close),
+              "AstOperator mirror is out of date with xylovane::AstOp");
+static_assert(static_cast<std::int32_t>(xylovane::AstOp::boll_lower) ==
+                  static_cast<std::int32_t>(AstOperator::boll_lower),
+              "AstOperator mirror is out of date with xylovane::AstOp");
+static_assert(static_cast<std::int32_t>(xylovane::AstOp::logic_not) ==
+                  static_cast<std::int32_t>(AstOperator::logic_not),
+              "AstOperator mirror is out of date with xylovane::AstOp");
+static_assert(xylovane::kMaxAstNodes == static_cast<std::size_t>(kAstMaxNodes),
+              "node limit mirror is out of date");
+static_assert(xylovane::kAstRuleCount == static_cast<std::size_t>(kAstRuleCount),
+              "rule count mirror is out of date");
+
+namespace {
+
+// Copy the caller's view into the engine's fixed-size program. Returns false
+// and sets the error when a node or rule index is out of range: an app bug in
+// the builder must not become a silently different strategy.
+bool copy_program(const AstProgramView& view, xylovane::AstProgram& out) {
+  if (view.node_count < 0 || view.node_count > kAstMaxNodes) {
+    set_error("ast_run: node_count out of range");
+    return false;
+  }
+  out = xylovane::AstProgram{};
+  for (std::int32_t i = 0; i < view.node_count; ++i) {
+    const AstNodeView& node = view.nodes[i];
+    if (node.op < 0 ||
+        node.op > static_cast<std::int32_t>(AstOperator::logic_not)) {
+      set_error("ast_run: unknown operator");
+      return false;
+    }
+    // Operands must point backwards: a forward or self reference is a cycle,
+    // and the single-pass evaluator has no way to wait for it.
+    const bool lhs_ok =
+        node.lhs == kAstNoNode || (node.lhs >= 0 && node.lhs < i);
+    const bool rhs_ok =
+        node.rhs == kAstNoNode || (node.rhs >= 0 && node.rhs < i);
+    if (!lhs_ok || !rhs_ok) {
+      set_error("ast_run: operand must reference an earlier node");
+      return false;
+    }
+    xylovane::AstNode& target = out.nodes[static_cast<std::size_t>(i)];
+    target.op = static_cast<xylovane::AstOp>(node.op);
+    target.lhs = node.lhs == kAstNoNode
+                     ? xylovane::kAstInvalid
+                     : static_cast<std::uint8_t>(node.lhs);
+    target.rhs = node.rhs == kAstNoNode
+                     ? xylovane::kAstInvalid
+                     : static_cast<std::uint8_t>(node.rhs);
+    if (node.period < 0 || node.period > 0xFFFF) {
+      set_error("ast_run: period out of range");
+      return false;
+    }
+    target.period = static_cast<std::uint16_t>(node.period);
+    target.constant = node.constant;
+  }
+  out.count = static_cast<std::uint8_t>(view.node_count);
+  for (std::int32_t slot = 0; slot < kAstRuleCount; ++slot) {
+    const std::int32_t entry = view.rules[slot];
+    if (entry == kAstNoNode) continue;
+    if (entry < 0 || entry >= view.node_count) {
+      set_error("ast_run: rule points outside the program");
+      return false;
+    }
+    out.rules[static_cast<std::size_t>(slot)] = static_cast<std::uint8_t>(entry);
+  }
+  if (!out.valid()) {
+    set_error("ast_run: program is not well formed");
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ast_program_valid(const AstProgramView* program) {
+  if (program == nullptr) return false;
+  xylovane::AstProgram converted;
+  return copy_program(*program, converted);
+}
+
+std::int32_t ast_series_limit() {
+  return static_cast<std::int32_t>(xylovane::kMaxAstSeries);
+}
+
+std::int32_t ast_node_limit() {
+  return static_cast<std::int32_t>(xylovane::kMaxAstNodes);
+}
+
+std::int32_t ast_no_node() {
+  // The wire value is kAstNoNode (-1): a view is a description, not the
+  // engine's byte encoding, and the copy step translates -1 into the engine's
+  // own kAstInvalid marker. Returning kAstInvalid here would make every Swift
+  // program fail validation, which is exactly what the tests caught.
+  return static_cast<std::int32_t>(kAstNoNode);
+}
+
+std::int32_t ast_operator_arity(std::int32_t op) {
+  if (op < 0 || op > static_cast<std::int32_t>(AstOperator::logic_not)) return -1;
+  const auto engine_op = static_cast<xylovane::AstOp>(op);
+  if (engine_op == xylovane::AstOp::constant ||
+      engine_op == xylovane::AstOp::price_open ||
+      engine_op == xylovane::AstOp::price_high ||
+      engine_op == xylovane::AstOp::price_low ||
+      engine_op == xylovane::AstOp::price_close ||
+      engine_op == xylovane::AstOp::price_volume ||
+      xylovane::is_indicator(engine_op)) {
+    return 0;
+  }
+  if (engine_op == xylovane::AstOp::logic_not) return 1;
+  // Everything else - arithmetic, comparisons, crosses, and/or - is binary.
+  // That is right even for cross rules: a cross is edge-triggered inside the
+  // evaluator but still compared against the same operands as a plain gt.
+  return 2;
+}
+
+Status ast_run(const DatasetHandle* handle, const AstRunConfig* config,
+               const AstProgramView* program, BacktestSummary* out_summary) {
+  clear_error();
+  auto* impl = impl_of(handle);
+  if (impl == nullptr || !impl->dataset || config == nullptr ||
+      program == nullptr || out_summary == nullptr) {
+    set_error("ast_run: invalid argument");
+    return Status::invalid_argument;
+  }
+  if (!(config->allocation > 0.0 && config->allocation <= 1.0)) {
+    set_error("ast_run: allocation must be in (0, 1]");
+    return Status::invalid_argument;
+  }
+
+  xylovane::AstProgram converted;
+  if (!copy_program(*program, converted)) return Status::invalid_argument;
+
+  const xylovane::MappedDataset& dataset = *impl->dataset;
+  const std::uint64_t rows = dataset.rows();
+  const xylovane::ExecutionConfig execution = execution_from(
+      config->initial_cash, config->slippage_bps, config->taker_fee_bps,
+      config->maker_fee_bps, config->latency_feed_ns, config->latency_order_ns,
+      config->seed);
+
+  // Same arena policy as backtest_run: sized for the dataset, grown in place,
+  // kept alive so the curve pointer the UI is charting stays valid.
+  const std::size_t bytes = xylovane::execution_arena_bytes(rows, execution);
+  if (!g_backtest.arena || g_backtest.arena->capacity() < bytes) {
+    g_backtest.arena = std::make_unique<xylovane::ArenaAllocator>(bytes);
+  }
+  if (!g_backtest.arena->valid()) {
+    set_error("ast_run: out of memory for the run arena");
+    return Status::unsupported;
+  }
+
+  g_backtest.program = converted;
+  xylovane::AstStrategyConfig strategy_config;
+  strategy_config.allocation = config->allocation;
+  strategy_config.allow_short = config->allow_short != 0;
+  xylovane::AstStrategy strategy(converted, strategy_config);
+
+  g_backtest.result = xylovane::run_bars_in_arena(dataset, strategy, execution,
+                                                  *g_backtest.arena);
+  fill_summary(g_backtest.result, out_summary);
+  // A strategy whose indicators could not be built reports unknown_schema and
+  // no trades rather than an empty equity curve with status ok.
+  if (out_summary->status != static_cast<std::int32_t>(xylovane::RunStatus::ok)) {
+    set_error("ast_run: the run did not complete (indicator or column failure)");
+    return Status::unsupported;
+  }
+  return Status::ok;
+}
+
 const double* backtest_equity_curve(std::int64_t* count_out) {
   if (count_out != nullptr) {
     *count_out = static_cast<std::int64_t>(g_backtest.result.equity_curve.size());
@@ -627,6 +806,7 @@ Status sweep_start(const DatasetHandle* handle, const SweepConfig* config) {
                               : static_cast<std::uint64_t>(config->max_combinations);
   spec.strategy.allocation = config->allocation;
   spec.strategy.allow_short = config->long_only == 0;
+  spec.cache_indicators = config->indicator_cache != 0;
   spec.execution = execution_from(config->initial_cash, config->slippage_bps,
                                   config->taker_fee_bps, config->maker_fee_bps,
                                   config->latency_feed_ns, config->latency_order_ns,
@@ -717,6 +897,18 @@ const double* sweep_best_equity_curve(std::int64_t* count_out) {
     *count_out = static_cast<std::int64_t>(g_sweep.best_curve.size());
   }
   return g_sweep.best_curve.data();
+}
+
+std::int32_t sweep_used_indicator_cache() {
+  return g_sweep.report.used_cache ? 1 : 0;
+}
+
+std::int64_t sweep_cached_series() {
+  return static_cast<std::int64_t>(g_sweep.report.cached_series);
+}
+
+std::int64_t sweep_cached_bytes() {
+  return static_cast<std::int64_t>(g_sweep.report.cached_bytes);
 }
 
 // ------------------------------------------------------------ diagnostics --

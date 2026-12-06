@@ -27,15 +27,101 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
+#include "xylovane/aligned.hpp"
 #include "xylovane/engine.hpp"
 #include "xylovane/strategy_ast.hpp"
 #include "xylovane/thread_pool.hpp"
 #include "xylovane/validation.hpp"
 
 namespace xylovane {
+
+// ------------------------------------------------- shared indicator cache --
+
+// Identity of one indicator column: what the strategy would have computed.
+struct IndicatorKey {
+  AstOp op = AstOp::ema;
+  std::uint16_t period = 0;
+
+  friend bool operator==(const IndicatorKey& a, const IndicatorKey& b) noexcept {
+    return a.op == b.op && a.period == b.period;
+  }
+};
+
+// Append every indicator node of `program` to `keys`, keeping the first
+// occurrence order and skipping duplicates already in `keys`.
+void collect_indicator_keys(const AstProgram& program,
+                            std::vector<IndicatorKey>& keys);
+
+// Every indicator column a grid needs, computed once per dataset, in parallel,
+// and read by every combination through AstStrategy::bind_series.
+//
+// Why this exists: a 10 x 7 EMA grid over 200k bars used to run 70 strategies
+// that each allocated and computed two 1.6 MB EMA columns - 140 full passes
+// over the close column. The grid only ever asks for 17 distinct columns, so
+// the cache computes those 17 and each combination binds two pointers.
+//
+// What it is not: a shortcut in the results. Cached and uncached columns come
+// from the same function (compute_indicator_column), so a sweep produces
+// bit-identical numbers either way; tests/test_sweep.cpp holds that line.
+//
+// Memory: series_count() * rows * 8 bytes, owned by the cache, 64-byte aligned,
+// and never touched by a run arena, so a worker can reset its arena per
+// combination without invalidating anything.
+class IndicatorCache {
+ public:
+  IndicatorCache() = default;
+  IndicatorCache(const IndicatorCache&) = delete;
+  IndicatorCache& operator=(const IndicatorCache&) = delete;
+  IndicatorCache(IndicatorCache&&) noexcept = default;
+  IndicatorCache& operator=(IndicatorCache&&) noexcept = default;
+  ~IndicatorCache() = default;
+
+  // Compute every key over `dataset`. Returns false (and leaves the cache
+  // empty) when a column cannot be built - an ATR on ticks, a key that is not
+  // an indicator, or an allocation failure - so the caller can fall back to
+  // per-run computation instead of reporting wrong numbers.
+  [[nodiscard]] bool build(const MappedDataset& dataset, RunMode mode,
+                           std::span<const IndicatorKey> keys, ThreadPool& pool);
+
+  [[nodiscard]] std::span<const double> find(AstOp op,
+                                             std::uint16_t period) const noexcept;
+  [[nodiscard]] std::size_t series_count() const noexcept { return columns_.size(); }
+  [[nodiscard]] std::size_t rows() const noexcept { return rows_; }
+  [[nodiscard]] std::size_t bytes() const noexcept;
+  [[nodiscard]] bool valid() const noexcept { return rows_ != 0 && !columns_.empty(); }
+
+  // Handle for AstStrategy::bind_series. Valid while this cache is alive.
+  [[nodiscard]] AstSeriesSource source() const noexcept;
+
+ private:
+  // A column is raw, 64-byte-aligned storage that is written exactly once by
+  // the worker that computes it. It is deliberately not zero-filled: the
+  // indicator pass overwrites every element, and on a 10 million row dataset
+  // the memset alone cost more than the EMA it preceded.
+  struct Column {
+    IndicatorKey key{};
+
+    struct Free {
+      void operator()(double* ptr) const noexcept {
+        AlignedAllocator<double>{}.deallocate(ptr, 0);
+      }
+    };
+
+    std::unique_ptr<double[], Free> data;
+    std::size_t size = 0;
+
+    [[nodiscard]] std::span<const double> span() const noexcept {
+      return std::span<const double>(data.get(), size);
+    }
+  };
+
+  std::vector<Column> columns_;
+  std::size_t rows_ = 0;
+};
 
 // Inclusive numeric range with a step: first, first+step, ..., <= last.
 struct SweepAxis {
@@ -70,6 +156,16 @@ struct SweepSpec {
   // will reach (the active cell count) and is filled by run_sweep.
   std::atomic<std::uint64_t>* progress_done = nullptr;
   std::uint64_t progress_total = 0;
+  // Compute each distinct indicator column once and share it across the grid
+  // (see IndicatorCache). Off by default because it was measured, not assumed:
+  // on a 200k-bar dataset with 696 EMA-cross combinations the shared cache ran
+  // 2-3% slower than recomputing per combination. Indicators are cheap next to
+  // the event loop, a lane's own columns stay in L2 while a shared cache has to
+  // be re-read from memory, and the two effects roughly cancel. It is a pure
+  // correctness-neutral switch (the tests pin both paths to the same bits), and
+  // it should win where a strategy carries many indicator nodes; enable it with
+  // --indicator-cache or set this field.
+  bool cache_indicators = false;
 };
 
 struct SweepPoint {
@@ -96,6 +192,14 @@ struct SweepReport {
   bool cancelled = false;
   std::uint64_t invariant_violations = 0;
   std::uint64_t progress_total = 0;  // mirrors SweepSpec::progress_total
+  // Shared indicator cache: whether this run used one, how many columns it
+  // held, how much memory that took and how long building it cost. When
+  // `used_cache` is false the sweep computed indicators per combination, which
+  // is slower but gives the same numbers.
+  bool used_cache = false;
+  std::uint64_t cached_series = 0;
+  std::uint64_t cached_bytes = 0;
+  double cache_build_seconds = 0.0;
 };
 
 // Run the whole grid over `dataset`. `points` must have exactly
@@ -113,11 +217,14 @@ struct SweepReport {
 // `range` only. Indicators are still computed over the whole dataset (the AST
 // strategy does that once), so a window sees the history before it rather than
 // a cold start - which is what a real walk-forward does.
+// `shared` lets walk-forward build the indicator cache once and hand the same
+// columns to every window; pass nullptr to let this call build its own.
 [[nodiscard]] SweepReport run_sweep_range(const MappedDataset& dataset,
                                           ThreadPool& pool,
                                           const SweepSpec& spec,
                                           std::span<SweepPoint> points,
-                                          RunRange range);
+                                          RunRange range,
+                                          const IndicatorCache* shared = nullptr);
 
 // Score a completed point for ranking: annualised Sharpe when the run was long
 // enough to annualise, otherwise the raw total return scaled to zero mean so

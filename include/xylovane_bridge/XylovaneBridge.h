@@ -223,6 +223,104 @@ XYLOVANE_BRIDGE_API Status backtest_validate(std::int32_t mc_paths,
                                              std::int32_t trials,
                                              ValidationSummary* out_summary);
 
+// --------------------------------------------------- strategy programs ----
+
+// Mirror of xylovane::AstOp for the app's rule builder. The numbering is fixed
+// by this enum: the engine's own enum is static_assert-checked against it in
+// EngineBridge.cpp, so the two cannot drift apart silently.
+enum class AstOperator : std::int32_t {
+  constant = 0,
+  price_open = 1,
+  price_high = 2,
+  price_low = 3,
+  price_close = 4,
+  price_volume = 5,
+  ema = 6,
+  sma = 7,
+  stddev = 8,
+  rsi = 9,
+  atr = 10,
+  boll_mid = 11,
+  boll_upper = 12,
+  boll_lower = 13,
+  add = 14,
+  sub = 15,
+  mul = 16,
+  div = 17,
+  gt = 18,
+  lt = 19,
+  ge = 20,
+  le = 21,
+  eq = 22,
+  cross_above = 23,
+  cross_below = 24,
+  logic_and = 25,
+  logic_or = 26,
+  logic_not = 27,
+};
+
+inline constexpr std::int32_t kAstMaxNodes = 64;
+inline constexpr std::int32_t kAstRuleCount = 4;
+inline constexpr std::int32_t kAstNoNode = -1;
+
+struct AstNodeView {
+  std::int32_t op;        // AstOperator
+  std::int32_t lhs;       // node index or kAstNoNode
+  std::int32_t rhs;       // node index or kAstNoNode
+  std::int32_t period;    // indicator period, 0 for other operators
+  double constant;        // value for AstOperator::constant
+};
+
+// A complete strategy: nodes in dependency order (every operand earlier than
+// its user) plus the four rule entry points. The app builds exactly this and
+// the engine copies it into a fixed 64-node program, so a UI slider change is
+// one struct pass, not a re-parse.
+struct AstProgramView {
+  std::int32_t node_count;                 // 0..64
+  std::int32_t rules[kAstRuleCount];       // entry node per AstRule, or -1
+  AstNodeView nodes[kAstMaxNodes];
+};
+
+// Everything a program run needs except the periods the program itself names.
+struct AstRunConfig {
+  double allocation;      // (0, 1]
+  double initial_cash;
+  double slippage_bps;
+  double taker_fee_bps;
+  double maker_fee_bps;
+  std::int32_t allow_short;   // 0 or 1
+  std::int64_t latency_feed_ns;
+  std::int64_t latency_order_ns;
+  std::uint64_t seed;
+};
+
+// Run one AST program over the open dataset. Blocking. The run replaces the
+// curve behind backtest_equity_curve() and the data behind backtest_validate(),
+// so the dashboard can validate the strategy the user just built. An invalid
+// program is refused with invalid_argument and a message naming the bad node.
+XYLOVANE_BRIDGE_API Status ast_run(const DatasetHandle* handle,
+                                   const AstRunConfig* config,
+                                   const AstProgramView* program,
+                                   BacktestSummary* out_summary);
+
+// True when `program` would be accepted by ast_run, without running it.
+XYLOVANE_BRIDGE_API bool ast_program_valid(const AstProgramView* program);
+
+// Rails the UI needs to keep its builder honest: how many nodes an indicator
+// series can occupy (the engine binds at most 12 columns), and whether an
+// operator is a leaf, an indicator, a comparison or a logic gate.
+XYLOVANE_BRIDGE_API std::int32_t ast_series_limit();
+XYLOVANE_BRIDGE_API std::int32_t ast_operator_arity(std::int32_t op);  // 0,1,2 or -1
+// The engine's fixed program size and its "no operand" marker, as functions
+// because C++ `inline constexpr` values do not import into Swift.
+XYLOVANE_BRIDGE_API std::int32_t ast_node_limit();
+XYLOVANE_BRIDGE_API std::int32_t ast_no_node();
+
+// Sweep results of the shared indicator cache, when the run used one.
+XYLOVANE_BRIDGE_API std::int32_t sweep_used_indicator_cache();
+XYLOVANE_BRIDGE_API std::int64_t sweep_cached_series();
+XYLOVANE_BRIDGE_API std::int64_t sweep_cached_bytes();
+
 struct SweepConfig {
   std::int32_t fast_first;
   std::int32_t fast_last;
@@ -241,6 +339,9 @@ struct SweepConfig {
   std::int64_t latency_feed_ns;
   std::int64_t latency_order_ns;
   std::uint64_t seed;
+  // 0 = compute indicator columns per combination (measured default, see
+  // SweepSpec::cache_indicators), 1 = build one shared cache first.
+  std::int32_t indicator_cache;
 };
 
 struct SweepEntry {

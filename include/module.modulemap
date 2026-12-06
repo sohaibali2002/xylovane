@@ -1,0 +1,15 @@
+// Swift C++ interoperability module for the Xylovane bridge.
+//
+// One module, one name: `CXylovaneBridge`, which is what Swift code writes
+// (`import CXylovaneBridge`) and what Swift Package Manager expects to find at
+// the root of the target's public headers. The C++ declarations themselves stay
+// in their `xylovane_bridge` namespace, so Swift reaches them as
+// `xylovane_bridge.ast_run(...)` inside this module.
+//
+// Xcode users who add `include/` to a target's header search path and enable
+// "C++ and Objective-C Interoperability" pick up this same file.
+module CXylovaneBridge {
+    header "xylovane_bridge/XylovaneBridge.h"
+    requires cplusplus
+    export *
+}

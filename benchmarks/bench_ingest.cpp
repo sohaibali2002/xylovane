@@ -120,6 +120,7 @@ int usage() {
                "  sweep <path> [--fast A:B:S] [--slow A:B:S] [--alloc F]\n"
                "               [--threads N] [--long-only] [--trials N]\n"
                "               [--mc-paths N] [--top N] [--cash F] [--seed N]\n"
+               "               [--indicator-cache] [--compare-cache]\n"
                "  walk-forward <path> --train ROWS [--holdout ROWS] [--step ROWS]\n"
                "               [--fast A:B:S] [--slow A:B:S] [--threads N]\n"
                "               [--long-only] [--slippage-bps F]\n");
@@ -573,9 +574,26 @@ int cmd_sweep(int argc, char** argv) {
   std::uint32_t trials = 0;  // 0 = the grid size
   std::uint32_t mc_paths = 1000;
   int top = 5;
+  // Benchmark switch: run the same grid twice, once sharing indicator columns
+  // and once computing them per combination, then compare timings and bits.
+  bool compare_cache = false;
 
   for (int i = 3; i < argc; ++i) {
     const char* flag = argv[i];
+    // Value-less switches are checked before the value guard, so a switch in
+    // the last position is not mistaken for an option missing its argument.
+    if (std::strcmp(flag, "--long-only") == 0) {
+      long_only = true;
+      continue;
+    }
+    if (std::strcmp(flag, "--compare-cache") == 0) {
+      compare_cache = true;
+      continue;
+    }
+    if (std::strcmp(flag, "--indicator-cache") == 0) {
+      spec.cache_indicators = true;
+      continue;
+    }
     if (i + 1 >= argc) {
       std::fprintf(stderr, "sweep: %s needs a value\n", flag);
       return 2;
@@ -620,8 +638,6 @@ int cmd_sweep(int argc, char** argv) {
     } else if (std::strcmp(flag, "--seed") == 0) {
       spec.execution.latency_seed = parse_u64(value, spec.execution.latency_seed);
       ++i;
-    } else if (std::strcmp(flag, "--long-only") == 0) {
-      long_only = true;
     } else {
       std::fprintf(stderr, "sweep: unknown option %s\n", flag);
       return 2;
@@ -643,6 +659,8 @@ int cmd_sweep(int argc, char** argv) {
                   : xylovane::RunMode::ticks;
   spec.long_only = long_only;
   spec.strategy = strategy_config;
+  // --compare-cache is an A/B, so the run it reports must be the cached one.
+  if (compare_cache) spec.cache_indicators = true;
 
   const std::uint64_t cells = spec.fast.count() * spec.slow.count();
   if (cells == 0) {
@@ -674,6 +692,47 @@ int cmd_sweep(int argc, char** argv) {
                   : 0.0);
   std::printf("invariants : %llu violations\n",
               static_cast<unsigned long long>(report.invariant_violations));
+  if (report.used_cache) {
+    std::printf("indicators : %llu shared columns (%.1f MB, built in %.3f s)\n",
+                static_cast<unsigned long long>(report.cached_series),
+                static_cast<double>(report.cached_bytes) / (1024.0 * 1024.0),
+                report.cache_build_seconds);
+  } else {
+    std::printf("indicators : computed per combination (no shared cache)\n");
+  }
+
+  if (compare_cache) {
+    // Same grid, cache off. The report's wall time is the measurement; the
+    // point-by-point comparison below is what proves the cache is a speed
+    // change and not a results change.
+    std::vector<xylovane::SweepPoint> uncached(static_cast<std::size_t>(cells));
+    xylovane::SweepSpec plain_spec = spec;
+    plain_spec.cache_indicators = false;
+    std::atomic<std::uint64_t> plain_progress{0};
+    plain_spec.progress_done = &plain_progress;
+    const xylovane::SweepReport plain =
+        xylovane::run_sweep(dataset, pool, plain_spec, uncached);
+
+    bool identical = plain.completed == report.completed &&
+                     plain.best == report.best;
+    for (std::size_t i = 0; identical && i < uncached.size(); ++i) {
+      const xylovane::Metrics& a = points[i].metrics;
+      const xylovane::Metrics& b = uncached[i].metrics;
+      identical = points[i].fast == uncached[i].fast &&
+                  points[i].slow == uncached[i].slow &&
+                  points[i].stability == uncached[i].stability &&
+                  a.valid == b.valid && a.final_equity == b.final_equity &&
+                  a.total_return == b.total_return && a.sharpe == b.sharpe &&
+                  a.max_drawdown == b.max_drawdown && a.fills == b.fills;
+    }
+    const double cached_s = report.wall_seconds;
+    const double plain_s = plain.wall_seconds;
+    std::printf("\ncache A/B  : shared %.3f s, per-combination %.3f s, speedup %.2fx\n",
+                cached_s, plain_s, cached_s > 0.0 ? plain_s / cached_s : 0.0);
+    std::printf("cache A/B  : results %s\n",
+                identical ? "bit-identical" : "DIFFER - cache is wrong");
+    if (!identical) return 3;
+  }
   if (!report.has_best) {
     std::printf("result     : no combination produced a tradeable run\n");
     return report.cancelled ? 130 : 0;

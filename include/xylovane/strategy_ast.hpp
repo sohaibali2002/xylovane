@@ -146,6 +146,41 @@ struct AstStrategyConfig {
   bool allow_short = true;            // false clamps short entries to flat
 };
 
+// A read-only supplier of indicator columns that were computed somewhere else.
+// A grid sweep shares one cache of EMA columns across every combination instead
+// of recomputing them per run, and a strategy that is handed this source binds
+// the cached columns in on_start rather than allocating and computing its own.
+//
+// A function pointer rather than a virtual base: the call happens once per
+// indicator node at start-up, never in the event loop, and this keeps the
+// strategy a plain value type with no vtable.
+struct AstSeriesSource {
+  const void* context = nullptr;
+  std::span<const double> (*lookup)(const void* context, AstOp op,
+                                    std::uint16_t period) noexcept = nullptr;
+
+  [[nodiscard]] std::span<const double> find(AstOp op,
+                                             std::uint16_t period) const noexcept {
+    return lookup == nullptr ? std::span<const double>{}
+                             : lookup(context, op, period);
+  }
+};
+
+// Compute one indicator column of `out.size()` values over the whole dataset.
+//
+// This is the single implementation used by AstStrategy::on_start and by the
+// sweep's IndicatorCache, so a cached column and an uncached one cannot drift
+// apart: same code, same input, same bytes out.
+//
+// `scratch` supplies temporary columns (a Bollinger band needs one); ATR needs
+// bar high/low and fails on a tick dataset, which has no such columns.
+[[nodiscard]] bool compute_indicator_column(AstOp op, std::size_t period,
+                                            std::span<const double> close,
+                                            std::span<const double> high,
+                                            std::span<const double> low,
+                                            std::span<double> out,
+                                            ArenaAllocator& scratch);
+
 // The interpreter. Implements the CRTP strategy interface used by run_bars and
 // run_ticks; nothing here is virtual.
 class AstStrategy {
@@ -155,11 +190,20 @@ class AstStrategy {
                        AstStrategyConfig config = AstStrategyConfig{})
       : program_(program), config_(config) {}
 
+  // Bind a cache of precomputed indicator columns. Call before on_start (the
+  // engine calls on_start itself, so set this on the strategy object first);
+  // nodes whose (op, period) the cache knows bind its buffer instead of
+  // allocating and computing one, and everything else falls back to computing.
+  void bind_series(AstSeriesSource source) noexcept { series_source_ = source; }
+
   void on_start(StrategyContext& context);
   void on_event(const MarketEvent& event, StrategyContext& context);
   void on_finish(StrategyContext&) noexcept {}
 
   [[nodiscard]] bool ready() const noexcept { return ready_; }
+  // Number of indicator columns the last on_start bound, whether computed into
+  // the arena or taken from a bound cache. Exposed for cache tests.
+  [[nodiscard]] std::size_t series_count() const noexcept { return series_count_; }
   [[nodiscard]] const AstProgram& program() const noexcept { return program_; }
   [[nodiscard]] const AstStrategyConfig& config() const noexcept { return config_; }
 
@@ -187,8 +231,11 @@ class AstStrategy {
   std::span<const double> volume_{};
 
   // One column per indicator node (in node order) and the mapping node -> slot.
-  std::array<double*, kMaxAstSeries> series_{};
+  // Columns are read-only: they are either claimed from the run arena or bound
+  // from a shared IndicatorCache, and the interpreter only ever reads them.
+  std::array<const double*, kMaxAstSeries> series_{};
   std::array<std::uint8_t, kMaxAstNodes> series_for_node_{};
+  AstSeriesSource series_source_{};
   // (only indicator nodes get a slot)
   std::size_t series_count_ = 0;
   std::size_t rows_ = 0;

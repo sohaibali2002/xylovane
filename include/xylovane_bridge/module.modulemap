@@ -1,8 +1,7 @@
-// Swift C++ interoperability module.
-// Add `include/` to the Xcode target's header search paths (or install this
-// directory) and enable "C++ and Objective-C Interoperability".
-module XylovaneBridge {
-    header "XylovaneBridge.h"
-    requires cplusplus
-    export *
-}
+// Superseded in 0.4.0 by include/module.modulemap.
+//
+// Swift Package Manager only reads a module map at the root of a target's
+// public headers, and the module that Swift imports must be named
+// CXylovaneBridge to match the target. Defining a second module here would
+// create two modules for one header, so this file deliberately defines none:
+// it is a marker, not a module map. Use include/module.modulemap.
