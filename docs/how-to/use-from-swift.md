@@ -41,6 +41,10 @@ underlying surface.
 The 0.3.0 module name was `XylovaneBridge`; it was renamed to `CXylovaneBridge`
 in 0.4.0 so the module, the SwiftPM target and the xcframework all share one
 name. Declarations are still reached through the `xylovane_bridge` namespace.
+Code written against 0.3.0 keeps compiling: `include/xylovane_bridge/` still
+carries a module map for the old `import XylovaneBridge` spelling when that
+directory is on the header search path. Both spellings are checked from the
+command line with `swiftc -typecheck -cxx-interoperability-mode=default`.
 
 ## 3. Open a dataset
 

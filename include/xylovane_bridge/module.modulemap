@@ -1,7 +1,15 @@
-// Superseded in 0.4.0 by include/module.modulemap.
+// Backwards-compatible module for 0.3.0 Swift code.
 //
-// Swift Package Manager only reads a module map at the root of a target's
-// public headers, and the module that Swift imports must be named
-// CXylovaneBridge to match the target. Defining a second module here would
-// create two modules for one header, so this file deliberately defines none:
-// it is a marker, not a module map. Use include/module.modulemap.
+// 0.4.0 renamed the module to `CXylovaneBridge` and moved its map to
+// include/module.modulemap, where SwiftPM reads it. Code written against
+// 0.3.0 imports `XylovaneBridge` with `-I include/xylovane_bridge`, so this map
+// keeps that spelling working: same header, same namespace, different module
+// name. The two modules are independent (SwiftPM only ever sees the one in
+// include/), so there is no duplicate definition.
+//
+// New code should write `import CXylovaneBridge`.
+module XylovaneBridge {
+    header "XylovaneBridge.h"
+    requires cplusplus
+    export *
+}
