@@ -1,0 +1,6 @@
+build/
+build-*/
+*.xylovane
+*.xylovane.tmp.*
+.DS_Store
+compile_commands.json

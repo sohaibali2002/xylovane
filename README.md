@@ -1,3 +1,202 @@
-# My workspace
+# Xylovane
 
-Built with ML AI Code.
+Xylovane is a C++23 engine for quantitative backtesting, written for Apple
+Silicon (arm64 macOS) and built to be driven by a SwiftUI / Metal desktop front
+end through a C++ interoperability boundary.
+
+**Status: 0.1.0 — data layer only.** What exists today is a memory-mapped
+columnar data store, a deterministic synthetic market generator, and the C++
+boundary Swift will call. There is no strategy API, no order matching, no P&L
+accounting and no UI yet. Nothing in this repository claims to be a working
+backtester.
+
+## What works today
+
+- **Memory-mapped columnar store.** A dataset is one file: a 128-byte header, a
+  table of 64-byte column descriptors, then 64-byte-aligned contiguous columns.
+  Readers map the file read-only and hand out spans into the mapping — no
+  parsing, no copying, no per-record allocation.
+- **Integrity on open.** CRC32C over the header, the column table and (when
+  written) every column; hardware CRC on ARMv8 and x86 SSE4.2, software
+  slicing-by-8 otherwise.
+- **Atomic writes.** A writer fills a temp file in the target directory,
+  `msync`s it, then `rename`s it into place. A crashed write leaves the
+  previous dataset untouched.
+- **Deterministic synthetic data.** Geometric Brownian motion bars with an
+  Ornstein–Uhlenbeck volatility process, and a Poisson-arrival tick stream,
+  generated in parallel straight into the mapping. Same seed, same bytes.
+- **CLI judge** (`xylovane_cli`) for generating, inspecting, checksum-scanning
+  and benchmarking datasets.
+- **Swift bridge** (`libxylovane_bridge`) behind a header written for Swift 6
+  C++ interop: no templates, no `std::string`, no `std::span`, no exceptions
+  crossing the boundary.
+
+## Requirements
+
+| | |
+|---|---|
+| Compiler | Clang 16+ or GCC 13+ with C++23 support |
+| CMake | 3.24 or newer |
+| OS | macOS 14+ on Apple Silicon (target); Linux x86_64 (portable fallback — what this repository has actually been built and tested on) |
+| Front end | Swift 6 with C++ interoperability, Xcode 16+ — for the bridge only |
+
+No third-party dependencies. The only external library is Apple `Accelerate`,
+located and linked automatically on macOS for arm64.
+
+## Build and first run
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+Configure output verified on Linux x86_64 (CMake 4.5.1, GCC 13):
+
+```
+-- xylovane: build type Release, C++23, Apple Silicon=FALSE
+-- xylovane: platform flags -march=native
+```
+
+Generate a million bars and inspect them:
+
+```sh
+./build/xylovane_cli gen bars /tmp/bars.xylovane 1000000 --threads 4 --seed 7
+./build/xylovane_cli info /tmp/bars.xylovane
+```
+
+Real output of those two commands:
+
+```
+bars: 1000000 rows · 45.78 MiB · 1 chunks · 4 threads · 0.291 s · 3.44 M rows/s
+path      : /tmp/bars.xylovane
+format    : v1 · 6 columns · 1000000 rows
+mapped    : 45.78 MiB
+  [0] ts_ns    i64  timestamp  offset=512 stride=8 crc=yes
+  [1] open     f64  price      offset=8000512 stride=8 crc=yes
+  [2] high     f64  price      offset=16000512 stride=8 crc=yes
+  [3] low      f64  price      offset=24000512 stride=8 crc=yes
+  [4] close    f64  price      offset=32000512 stride=8 crc=yes
+  [5] volume   f64  volume     offset=40000512 stride=8 crc=yes
+checksums : verified
+```
+
+Then stream every column back to re-check its checksum:
+
+```sh
+./build/xylovane_cli scan /tmp/bars.xylovane --verify
+```
+
+```
+checksum  : crc32c 0xb643ea7c
+rows      : 1000000
+scan      : 45.78 MiB in 0.009 s · 5.60 GB/s · 116.66 M rows/s
+latency   : 0.8 ns/row · block p50 0.05 ms · p99 0.05 ms · p99.9 0.05 ms
+price     : first 100.0000 · last 107.7200 · min 65.9700 · max 146.1400 · mean 97.7960
+integrity : all column checksums verified
+map       : 0.001 ms
+```
+
+Absorbing I/O and padding, `scan` is a sequential CRC32C pass over the mapped
+columns; the 0.8 ns/row is what that pass measures on this host.
+
+## Tests
+
+```sh
+ctest --test-dir build --output-on-failure
+```
+
+Or run the binary directly for per-case output:
+
+```sh
+./build/xylovane_tests
+```
+
+23 cases / 12,507 checks cover the format layout, CRC32C vectors, writer
+atomicity, open-time validation failures, mapping and column access, generator
+determinism and market invariants. All pass on Linux x86_64, including under
+`-Werror` and under AddressSanitizer + UndefinedBehaviorSanitizer (see
+[docs/how-to/build-and-test.md](docs/how-to/build-and-test.md)).
+
+## Build targets
+
+| Target | Artifact | Purpose |
+|---|---|---|
+| `xylovane` | `libxylovane.a` | Storage, generation, CRC |
+| `xylovane_cli` | `xylovane_cli` | Generate / inspect / scan / benchmark from a shell |
+| `xylovane_bridge` | `libxylovane_bridge.so` \| `.dylib` | Swift interop library |
+| `xylovane_tests` | `xylovane_tests` | Verification suite (also registered with CTest) |
+
+## Measured performance
+
+Measured on **Linux x86_64, portable fallback path, 4 threads, Release with
+LTO** — not on Apple Silicon. No Apple Silicon numbers are quoted here because
+this code has not run on an Apple Silicon machine yet.
+
+```sh
+./build/xylovane_cli bench --bars 2000000 --ticks 20000000 --threads 4 --dir /tmp/xyv-docs
+```
+
+```
+arch      : x86_64 · portable fallback
+cache line: 64 bytes
+
+bars  : 2000000 bars in 0.421 s → 4.75 M bars/s · 91.55 MiB · 4 threads
+ticks : 20000000 events in 1.641 s → 12.19 M events/s · 572.21 MiB · 4 threads
+checksum  : crc32c 0x11b24bfe
+
+/tmp/xyv-docs/xylovane-bench-bars.xylovane
+  map     : 0.020 ms for 2000000 rows (no parse, no copy)
+  scan    : 91.55 MiB in 0.019 s → 5.13 GB/s · 106.81 M rows/s
+  latency : 0.8 ns/row · block p50 0.05 ms · p99 0.06 ms · p99.9 0.06 ms
+  price   : first 100.0000 · last 573.7300 · min 99.2500 · max 578.7400 · mean 240.0625
+  integrity: verified
+checksum  : crc32c 0x29c8213b
+
+/tmp/xyv-docs/xylovane-bench-ticks.xylovane
+  map     : 0.017 ms for 20000000 rows (no parse, no copy)
+  scan    : 572.20 MiB in 0.114 s → 5.24 GB/s · 174.70 M rows/s
+  latency : 0.8 ns/row · block p50 0.05 ms · p99 0.06 ms · p99.9 0.06 ms
+  price   : first 99.8200 · last 39.9000 · min 18.5700 · max 191.4500 · mean 54.8050
+  integrity: verified
+```
+
+Treat these as one run of one host with the data already in page cache, not as
+a specification. Run-to-run variation of a few percent is normal.
+
+## Repository layout
+
+```
+include/xylovane/          public C++ headers (platform, format, store, generator)
+include/xylovane_bridge/   Swift-importable header + module.modulemap
+src/                       store, generator, CRC32C implementations
+bridge/                    Swift interop shim
+benchmarks/                xylovane_cli
+tests/                     verification suite
+docs/                      tutorials, how-to, reference, explanation
+```
+
+## What is not here yet
+
+- Strategy, indicator and portfolio layers (phases 3–4).
+- Order book, execution simulation, tick-to-trade latency (phase 4).
+- A reusable thread pool: generation fans chunks out over `std::thread` for the
+  duration of one run (phase 5 refactor).
+- Any Metal/SwiftUI front end, and no `Package.swift` for one.
+- Apple Silicon measurements. The arm64 paths (`-mcpu=native`, Accelerate,
+  NEON, ARM CRC32) are compile-guarded in `include/xylovane/platform.hpp` but
+  have not been built or benchmarked on Apple hardware here.
+- `-ffast-math` is applied to `src/synthetic.cpp` only (synthetic data
+  generation). Accounting paths are not compiled with it.
+
+## Documentation
+
+Start at [docs/README.md](docs/README.md). Shortest path:
+[tutorial](docs/tutorials/quickstart.md) → [CLI reference](docs/reference/cli.md)
+→ [file format](docs/reference/file-format.md) →
+[architecture](docs/explanation/architecture.md).
+
+## Licence
+
+No licence file has been added yet, so this code is not licensed for reuse.
+That is a decision for the repository owner, not something this project can
+assume. See `CHANGELOG.md` for what 0.1.0 contains.

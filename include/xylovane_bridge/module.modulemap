@@ -1,0 +1,8 @@
+// Swift C++ interoperability module.
+// Add `include/` to the Xcode target's header search paths (or install this
+// directory) and enable "C++ and Objective-C Interoperability".
+module XylovaneBridge {
+    header "XylovaneBridge.h"
+    requires cplusplus
+    export *
+}
