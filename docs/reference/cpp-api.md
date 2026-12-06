@@ -180,6 +180,58 @@ does not depend on how many threads run or how the work was split. `progress`,
 when given, is advanced as chunks complete. `AtomicProgress` is
 `std::atomic<std::uint64_t>`.
 
+## `memory.hpp`
+
+| Symbol | Description |
+|---|---|
+| `ArenaAllocator(bytes, alignment = kCacheLineSize)` | One aligned block, bump-allocated; `allocate`, `allocate_array<T>(n)`, `reset()`, `valid()`, `capacity()`, `used()`, `peak()`, `allocations()`, `failures()` |
+| `SPSCRingBuffer<T, Capacity>` | Lock-free single-producer/single-consumer queue; `try_push`, `push_unchecked`, `try_pop`, `peek`, `size`, `empty`, `full` |
+| `kFalseSharingPad` | `128`; the pad between ring-buffer indices |
+
+`Capacity` must be a power of two; all slots are usable because the indices are
+monotonic counters. The arena's aligned `new[]` is paired with the aligned form
+of `operator delete[]` (a type mismatch here was caught by ASan).
+
+## `indicators.hpp`
+
+`sma`, `ema`, `rolling_stddev`, `bollinger`, `rsi`, `atr`, `sum_span`. Every
+kernel takes `std::span<const double>` and writes a span of the same length,
+filling warm-up entries with `NaN` and returning `false` instead of touching
+invalid memory. Formulas, tolerances and the SIMD dispatch are on the
+[indicators reference](indicators.md).
+
+## `order_book.hpp`
+
+| Symbol | Description |
+|---|---|
+| `enum class Side : i8` | `buy 1`, `sell -1`; `opposite(Side)` |
+| `enum class OrderType : u8` | `market`, `limit`, `stop`, `ioc`, `fok` |
+| `enum class OrderStatus : u8` | `new_order`, `pending`, `resting`, `partially_filled`, `filled`, `cancelled`, `rejected` |
+| `struct OrderRequest` | `side`, `type`, `quantity`, `price`, `client_id` |
+| `struct Fill` | `order_id`, `client_id`, `side`, `price`, `quantity`, `fee`, `maker`, `ts_ns`, `event_index` |
+| `struct OrderState` | Request, status, filled quantity, VWAP fields, timestamps, `fill_count`, `rejection_reason` |
+| `L1Book` | Best bid/ask with resting size; `update_quote`, `on_trade`, `top_of_book`, `consume` |
+| `kReject*` | `kRejectBadQuantity`, `kRejectNoDepth`, `kRejectBookEmpty`, `kRejectFillOrKill`, `kRejectNoSlot` |
+
+## `engine.hpp`
+
+`MarketEvent`, `ExecutionConfig`, `LatencyStats`, `RunStatus`, `BacktestResult`,
+`StrategyContext`, `StrategyConcept`, `ExecutionEngine`, `run_bars<Strategy>`,
+`run_ticks<Strategy>`. Full field tables are on the
+[engine reference](engine-api.md).
+
+## `portfolio.hpp`
+
+`PortfolioConfig`, `Metrics`, `Portfolio`, `compute_metrics`, `percentile`.
+Accounting equations and metric definitions are on the
+[portfolio reference](portfolio-and-metrics.md).
+
+## `strategies.hpp`
+
+`EmaCrossConfig`/`EmaCrossStrategy` (bars) and
+`MeanReversionConfig`/`MeanReversionStrategy` (ticks): the two reference
+strategies the CLI runs. Demonstrations of the interface, not tuned systems.
+
 ## Example
 
 ```cpp

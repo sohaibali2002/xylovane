@@ -300,6 +300,7 @@ GenReport generate_ticks(std::string_view path, std::uint64_t rows,
     for (std::uint64_t i = i0; i < i1; ++i) {
       const double mid = anchor * std::exp(price[i]);
       price[i] = round_to_tick(mid * (1.0 + half_spread * static_cast<double>(side[i])), tick);
+      if (type[i] == 1) size[i] *= params.quote_size_multiplier;
     }
   });
 

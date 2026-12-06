@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(xylovane
-  VERSION 0.1.0
+  VERSION 0.2.0
   DESCRIPTION "Xylovane: cache-local quantitative backtesting engine"
   LANGUAGES CXX)
 
@@ -86,6 +86,9 @@ endif()
 add_library(xylovane STATIC
   src/crc32c.cpp
   src/data_store.cpp
+  src/engine.cpp
+  src/indicators.cpp
+  src/portfolio.cpp
   src/synthetic.cpp
 )
 add_library(xylovane::xylovane ALIAS xylovane)
@@ -122,6 +125,9 @@ if(XYLOVANE_BUILD_BRIDGE)
     $<INSTALL_INTERFACE:include>
   )
   target_link_libraries(xylovane_bridge PRIVATE xylovane xylovane_build_flags)
+  # bridge_version() reports this string, so it cannot drift from the project.
+  target_compile_definitions(xylovane_bridge PRIVATE
+    XYLOVANE_PROJECT_VERSION="${PROJECT_VERSION}")
   set_target_properties(xylovane_bridge PROPERTIES
     OUTPUT_NAME xylovane_bridge
     CXX_VISIBILITY_PRESET hidden
@@ -159,6 +165,10 @@ if(XYLOVANE_BUILD_TESTS)
     tests/test_format.cpp
     tests/test_data_store.cpp
     tests/test_synthetic.cpp
+    tests/test_memory.cpp
+    tests/test_indicators.cpp
+    tests/test_portfolio.cpp
+    tests/test_engine.cpp
   )
   target_link_libraries(xylovane_tests PRIVATE xylovane xylovane_build_flags)
   add_test(NAME xylovane_tests COMMAND xylovane_tests)

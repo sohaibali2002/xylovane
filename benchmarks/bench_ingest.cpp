@@ -1,10 +1,15 @@
-// CLI judge for the storage and generation layer.
+// CLI judge for the storage, generation and execution layers.
 //
 //   xylovane_cli gen bars  <path> <rows> [--threads N] [--seed N]
 //   xylovane_cli gen ticks <path> <rows> [--threads N] [--seed N]
 //   xylovane_cli info <path>
 //   xylovane_cli scan <path> [--verify]
 //   xylovane_cli bench [--bars N] [--ticks N] [--dir PATH] [--threads N]
+//   xylovane_cli backtest <path> [--strategy ema_cross|mean_reversion]
+//                              [--feed-latency-us N] [--order-latency-us N]
+//                              [--jitter-us N] [--slippage-bps F]
+//                              [--taker-fee-bps F] [--maker-fee-bps F]
+//                              [--cash F] [--seed N]
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
@@ -16,8 +21,10 @@
 
 #include "xylovane/crc32c.hpp"
 #include "xylovane/data_store.hpp"
+#include "xylovane/engine.hpp"
 #include "xylovane/platform.hpp"
 #include "xylovane/records.hpp"
+#include "xylovane/strategies.hpp"
 #include "xylovane/synthetic.hpp"
 
 namespace {
@@ -93,13 +100,174 @@ struct ScanReport {
 
 int usage() {
   std::fprintf(stderr,
-               "xylovane_cli - storage and generation judge\n"
+               "xylovane_cli - storage, generation and execution judge\n"
                "  gen bars  <path> <rows> [--threads N] [--seed N]\n"
                "  gen ticks <path> <rows> [--threads N] [--seed N]\n"
+               "            [--ticks-per-bar N] [--bar-seconds F]\n"
                "  info <path>\n"
                "  scan <path> [--verify]\n"
-               "  bench [--bars N] [--ticks N] [--dir PATH] [--threads N]\n");
+               "  bench [--bars N] [--ticks N] [--dir PATH] [--threads N]\n"
+               "  backtest <path> [--strategy ema_cross|mean_reversion]\n"
+               "                  [--feed-latency-us N] [--order-latency-us N]\n"
+               "                  [--jitter-us N] [--slippage-bps F]\n"
+               "                  [--taker-fee-bps F] [--maker-fee-bps F]\n"
+               "                  [--cash F] [--seed N]\n");
   return 2;
+}
+
+double parse_double(const char* text, double fallback) {
+  if (text == nullptr) return fallback;
+  char* end = nullptr;
+  const double value = std::strtod(text, &end);
+  return end == text ? fallback : value;
+}
+
+std::int64_t micros_to_ns(double micros) {
+  return static_cast<std::int64_t>(micros * 1000.0);
+}
+
+double ns_to_micros(double ns) { return ns / 1000.0; }
+
+// Runs one strategy over one dataset and prints the report the README quotes.
+// Every number comes from the same library the tests exercise; the CLI adds no
+// arithmetic of its own beyond unit conversion.
+int cmd_backtest(int argc, char** argv) {
+  if (argc < 3) return usage();
+  const std::string path = argv[2];
+
+  std::string strategy_name = "auto";
+  xylovane::ExecutionConfig config;
+  double feed_us = 20.0;
+  double order_us = 50.0;
+  double jitter_us = 0.0;
+  double initial_cash = 1'000'000.0;
+
+  for (int i = 3; i + 1 < argc; i += 2) {
+    const char* flag = argv[i];
+    const char* value = argv[i + 1];
+    if (std::strcmp(flag, "--strategy") == 0) {
+      strategy_name = value;
+    } else if (std::strcmp(flag, "--feed-latency-us") == 0) {
+      feed_us = parse_double(value, feed_us);
+    } else if (std::strcmp(flag, "--order-latency-us") == 0) {
+      order_us = parse_double(value, order_us);
+    } else if (std::strcmp(flag, "--jitter-us") == 0) {
+      jitter_us = parse_double(value, jitter_us);
+    } else if (std::strcmp(flag, "--slippage-bps") == 0) {
+      config.slippage_bps = parse_double(value, config.slippage_bps);
+    } else if (std::strcmp(flag, "--taker-fee-bps") == 0) {
+      config.taker_fee_bps = parse_double(value, config.taker_fee_bps);
+    } else if (std::strcmp(flag, "--maker-fee-bps") == 0) {
+      config.maker_fee_bps = parse_double(value, config.maker_fee_bps);
+    } else if (std::strcmp(flag, "--cash") == 0) {
+      initial_cash = parse_double(value, initial_cash);
+    } else if (std::strcmp(flag, "--seed") == 0) {
+      config.latency_seed = parse_u64(value, config.latency_seed);
+    } else {
+      std::fprintf(stderr, "backtest: unknown option %s\n", flag);
+      return 2;
+    }
+  }
+
+  config.feed_latency_ns = micros_to_ns(feed_us);
+  config.order_latency_ns = micros_to_ns(order_us);
+  config.latency_jitter_ns = micros_to_ns(jitter_us);
+  config.portfolio.initial_cash = initial_cash;
+  if (config.feed_latency_ns < 0 || config.order_latency_ns < 0 ||
+      config.latency_jitter_ns < 0 || !(initial_cash > 0.0)) {
+    std::fprintf(stderr, "backtest: latencies and cash must be non-negative\n");
+    return 2;
+  }
+
+  xylovane::StoreResult opened = xylovane::MappedDataset::open(path);
+  if (!opened.ok()) {
+    std::fprintf(stderr, "backtest: cannot open %s: %s (%s)\n", path.c_str(),
+                 xylovane::status_message(opened.status), opened.message.c_str());
+    return 1;
+  }
+  const xylovane::MappedDataset& dataset = *opened.dataset;
+
+  // Bars carry a close column (the fourth price-role column); ticks do not.
+  // The mode decides the column layout, so it is derived from the schema
+  // rather than guessed.
+  const bool bars = dataset.find_role(xylovane::ColumnRole::price, 3) >= 0;
+  if (!bars && dataset.find_role(xylovane::ColumnRole::price, 0) < 0) {
+    std::fprintf(stderr, "backtest: %s has no price column\n", path.c_str());
+    return 1;
+  }
+  if (strategy_name == "auto") {
+    strategy_name = bars ? "ema_cross" : "mean_reversion";
+  } else if (strategy_name != "ema_cross" && strategy_name != "mean_reversion") {
+    std::fprintf(stderr, "backtest: unknown strategy %s\n", strategy_name.c_str());
+    return 2;
+  }
+  if (bars != (strategy_name == "ema_cross")) {
+    std::fprintf(stderr,
+                 "backtest: strategy %s does not match a %s dataset "
+                 "(use --strategy %s)\n",
+                 strategy_name.c_str(), bars ? "bar" : "tick",
+                 bars ? "ema_cross" : "mean_reversion");
+    return 1;
+  }
+
+  xylovane::BacktestResult result;
+  if (bars) {
+    xylovane::EmaCrossStrategy strategy;
+    result = xylovane::run_bars(dataset, strategy, config);
+  } else {
+    xylovane::MeanReversionStrategy strategy;
+    result = xylovane::run_ticks(dataset, strategy, config);
+  }
+
+  const xylovane::Metrics& m = result.metrics;
+  std::printf("dataset   : %s (%s, %" PRIu64 " events)\n", path.c_str(),
+              bars ? "bars" : "ticks", result.events);
+  std::printf("strategy  : %s\n", strategy_name.c_str());
+  std::printf("engine    : feed %.1f us, order %.1f us, jitter %.1f us\n",
+              ns_to_micros(static_cast<double>(config.feed_latency_ns)),
+              ns_to_micros(static_cast<double>(config.order_latency_ns)),
+              ns_to_micros(static_cast<double>(config.latency_jitter_ns)));
+  std::printf("execution : slippage %.2f bps, taker fee %.2f bps, maker fee %.2f bps\n",
+              config.slippage_bps, config.taker_fee_bps, config.maker_fee_bps);
+  std::printf("throughput: %.0f events/s in %.3f s\n", result.events_per_second,
+              result.wall_seconds);
+  std::printf("orders    : %" PRIu64 " submitted, %" PRIu64 " filled, %" PRIu64
+              " rejected, %" PRIu64 " cancelled\n",
+              result.orders_submitted, result.orders_filled, result.orders_rejected,
+              result.orders_cancelled);
+  std::printf("fills     : %" PRIu64 " (%" PRIu64 " left a remainder)\n", result.fills,
+              result.partial_fills);
+  std::printf("latency   : p50 %.1f us, p99 %.1f us, p99.9 %.1f us, max %.1f us (%" PRIu64
+              " samples)\n",
+              ns_to_micros(result.latency.p50_ns), ns_to_micros(result.latency.p99_ns),
+              ns_to_micros(result.latency.p999_ns), ns_to_micros(result.latency.max_ns),
+              result.latency.samples);
+  std::printf("equity    : %.2f -> %.2f (%.3f %%)\n", result.initial_equity,
+              result.final_equity, m.total_return * 100.0);
+  std::printf("ledger    : realized %.2f, unrealized %.2f, fees %.2f, position %.6f\n",
+              m.realized_pnl,
+              result.final_position * (result.last_price - result.final_average_cost),
+              result.fees_paid, result.final_position);
+  if (m.annualised) {
+    std::printf("risk      : CAGR %.3f %%, vol %.3f %%, Sharpe %.3f, Sortino %.3f\n",
+                m.cagr * 100.0, m.annualized_volatility * 100.0, m.sharpe, m.sortino);
+    std::printf("drawdown  : %.3f %% (Calmar %.3f)\n", m.max_drawdown * 100.0, m.calmar);
+  } else {
+    std::printf("risk      : n/a (run spans %.3f h, under a day; annualising would "
+                "invent information)\n",
+                m.years * 365.0 * 24.0);
+    std::printf("drawdown  : %.3f %%\n", m.max_drawdown * 100.0);
+  }
+  std::printf("trades    : %" PRIu64 " closing fills, win rate %.2f %%, profit factor %.3f\n",
+              m.closing_fills, m.win_rate * 100.0, m.profit_factor);
+  std::printf("invariants: %" PRIu64 " violations\n", result.invariant_violations);
+
+  if (!result.ok()) {
+    std::fprintf(stderr, "backtest failed: %s\n",
+                 xylovane::run_status_message(result.status));
+    return 1;
+  }
+  return 0;
 }
 
 // Full-column scan: CRC32C over every byte of every column (pure memory
@@ -186,9 +354,13 @@ int cmd_gen(int argc, char** argv) {
   std::uint32_t threads = 0;
   std::uint64_t seed = 0;
   bool seed_set = false;
+  std::uint64_t ticks_per_bar = 0;
+  double bar_seconds = 0.0;
   for (int i = 5; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--threads") == 0) threads = static_cast<std::uint32_t>(parse_u64(argv[i + 1], 0));
     if (std::strcmp(argv[i], "--seed") == 0) { seed = parse_u64(argv[i + 1], 0); seed_set = true; }
+    if (std::strcmp(argv[i], "--ticks-per-bar") == 0) ticks_per_bar = parse_u64(argv[i + 1], 0);
+    if (std::strcmp(argv[i], "--bar-seconds") == 0) bar_seconds = parse_double(argv[i + 1], 0.0);
   }
 
   xylovane::GenReport report;
@@ -202,6 +374,11 @@ int cmd_gen(int argc, char** argv) {
     xylovane::SyntheticTicksParams params{};
     params.threads = threads;
     if (seed_set) params.seed = seed;
+    // Tick spacing is bar_interval / ticks_per_bar; the defaults (60 s / 8)
+    // produce one print every 7.5 s, which is far coarser than any latency
+    // model. Dense feeds use --ticks-per-bar.
+    if (ticks_per_bar > 0) params.ticks_per_bar = static_cast<std::uint32_t>(ticks_per_bar);
+    if (bar_seconds > 0.0) params.bar_interval_ns = micros_to_ns(bar_seconds * 1e6);
     report = xylovane::generate_ticks(path, rows, params);
   } else {
     return usage();
@@ -364,5 +541,6 @@ int main(int argc, char** argv) {
     return cmd_scan(argv[2], verify);
   }
   if (command == "bench") return cmd_bench(argc, argv);
+  if (command == "backtest") return cmd_backtest(argc, argv);
   return usage();
 }

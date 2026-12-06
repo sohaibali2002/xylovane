@@ -4,11 +4,14 @@ Xylovane is a C++23 engine for quantitative backtesting, written for Apple
 Silicon (arm64 macOS) and built to be driven by a SwiftUI / Metal desktop front
 end through a C++ interoperability boundary.
 
-**Status: 0.1.0 — data layer only.** What exists today is a memory-mapped
-columnar data store, a deterministic synthetic market generator, and the C++
-boundary Swift will call. There is no strategy API, no order matching, no P&L
-accounting and no UI yet. Nothing in this repository claims to be a working
-backtester.
+**Status: 0.2.0 — engine core.** What exists today is a memory-mapped columnar
+data store, a deterministic synthetic market generator, SIMD indicator kernels,
+an L1 execution engine with latency, fees and slippage, a double-entry portfolio
+ledger with metrics, a CLI that can run a backtest, and the C++ boundary Swift
+will call. There is no UI, no Swift package and no Apple Silicon measurement yet,
+and the market model is deliberately simple — see
+[docs/explanation/execution-model.md](docs/explanation/execution-model.md) for
+what is and is not simulated.
 
 ## What works today
 
@@ -25,8 +28,17 @@ backtester.
 - **Deterministic synthetic data.** Geometric Brownian motion bars with an
   Ornstein–Uhlenbeck volatility process, and a Poisson-arrival tick stream,
   generated in parallel straight into the mapping. Same seed, same bytes.
-- **CLI judge** (`xylovane_cli`) for generating, inspecting, checksum-scanning
-  and benchmarking datasets.
+- **Indicator kernels.** SMA, EMA, rolling standard deviation, Bollinger bands,
+  RSI and ATR over contiguous columns, with NEON / Accelerate specialisations
+  whose scalar fallback is the reference. NaN warm-up, deterministic output.
+- **Execution engine.** Five order types (market, limit, IOC, FOK, stop),
+  partial fills against an L1 book, two-clock latency (feed + order, optional
+  seeded jitter), maker/taker fees and slippage, all in event time.
+- **Portfolio ledger.** Average-cost accounting, realized and unrealized P&L,
+  cash, equity curve, drawdowns, CAGR, volatility, Sharpe, Sortino, Calmar,
+  win rate and profit factor. Runs shorter than a year refuse to annualise.
+- **CLI judge** (`xylovane_cli`) for generating, inspecting, checksum-scanning,
+  benchmarking datasets and running `backtest` with one of two demo strategies.
 - **Swift bridge** (`libxylovane_bridge`) behind a header written for Swift 6
   C++ interop: no templates, no `std::string`, no `std::span`, no exceptions
   crossing the boundary.
@@ -80,6 +92,37 @@ mapped    : 45.78 MiB
 checksums : verified
 ```
 
+Run a strategy through the execution engine:
+
+```sh
+./build/xylovane_cli gen bars /tmp/bars.xylovane 200000 --threads 4 --seed 7
+./build/xylovane_cli backtest /tmp/bars.xylovane --strategy ema_cross
+```
+
+```
+dataset   : /tmp/bars.xylovane (bars, 200000 events)
+strategy  : ema_cross
+engine    : feed 20.0 us, order 50.0 us, jitter 0.0 us
+execution : slippage 0.00 bps, taker fee 0.00 bps, maker fee 0.00 bps
+throughput: 49825188 events/s in 0.004 s
+orders    : 5299 submitted, 5299 filled, 0 rejected, 0 cancelled
+fills     : 5299 (0 left a remainder)
+latency   : p50 60000000.0 us, p99 60000000.0 us, p99.9 60000000.0 us, max 60000000.0 us (5299 samples)
+equity    : 1000000.00 -> 914414.46 (-8.559 %)
+ledger    : realized -84148.02, unrealized -1437.52, fees 0.00, position 8456.000000
+risk      : CAGR -20.953 %, vol 46.515 %, Sharpe -0.273, Sortino -0.386
+drawdown  : 30.795 % (Calmar -0.680)
+trades    : 5298 closing fills, win rate 30.16 %, profit factor 0.985
+invariants: 0 violations
+```
+
+The p50 latency looks huge because it is event-clock time: the bars are one
+minute apart, so an order decided on one bar can only fill on the next, and no
+configured latency below 60 s can be observed. Use a tick dataset to see latency
+that is not quantised by the bar interval. `ema_cross` is a demo strategy with
+no edge; the loss above is synthetic noise, not a result about markets. A
+`0 violations` line means the engine's own invariants held on every fill.
+
 Then stream every column back to re-check its checksum:
 
 ```sh
@@ -111,18 +154,21 @@ Or run the binary directly for per-case output:
 ./build/xylovane_tests
 ```
 
-23 cases / 12,507 checks cover the format layout, CRC32C vectors, writer
+61 cases / 27,052 checks cover the format layout, CRC32C vectors, writer
 atomicity, open-time validation failures, mapping and column access, generator
-determinism and market invariants. All pass on Linux x86_64, including under
-`-Werror` and under AddressSanitizer + UndefinedBehaviorSanitizer (see
+determinism and market invariants, indicator formulas against scalar
+references, arena and ring-buffer behaviour, order matching and latency,
+portfolio accounting identity and every reported metric. All pass on Linux
+x86_64 in a Release build; the suite is also kept green under `-Werror` and
+under AddressSanitizer + UndefinedBehaviorSanitizer (see
 [docs/how-to/build-and-test.md](docs/how-to/build-and-test.md)).
 
 ## Build targets
 
 | Target | Artifact | Purpose |
 |---|---|---|
-| `xylovane` | `libxylovane.a` | Storage, generation, CRC |
-| `xylovane_cli` | `xylovane_cli` | Generate / inspect / scan / benchmark from a shell |
+| `xylovane` | `libxylovane.a` | Storage, generation, CRC, indicators, engine, portfolio |
+| `xylovane_cli` | `xylovane_cli` | Generate / inspect / scan / benchmark / backtest from a shell |
 | `xylovane_bridge` | `libxylovane_bridge.so` \| `.dylib` | Swift interop library |
 | `xylovane_tests` | `xylovane_tests` | Verification suite (also registered with CTest) |
 
@@ -166,9 +212,11 @@ a specification. Run-to-run variation of a few percent is normal.
 ## Repository layout
 
 ```
-include/xylovane/          public C++ headers (platform, format, store, generator)
+include/xylovane/          public C++ headers (format, store, generator,
+                           indicators, engine, portfolio, strategies, memory)
 include/xylovane_bridge/   Swift-importable header + module.modulemap
-src/                       store, generator, CRC32C implementations
+src/                       store, generator, CRC32C, indicators, engine,
+                           portfolio
 bridge/                    Swift interop shim
 benchmarks/                xylovane_cli
 tests/                     verification suite
@@ -177,11 +225,11 @@ docs/                      tutorials, how-to, reference, explanation
 
 ## What is not here yet
 
-- Strategy, indicator and portfolio layers (phases 3–4).
-- Order book, execution simulation, tick-to-trade latency (phase 4).
 - A reusable thread pool: generation fans chunks out over `std::thread` for the
   duration of one run (phase 5 refactor).
 - Any Metal/SwiftUI front end, and no `Package.swift` for one.
+- Multi-asset and multi-venue runs: the engine matches against one L1 book at a
+  time and models no queue position or self-impact.
 - Apple Silicon measurements. The arm64 paths (`-mcpu=native`, Accelerate,
   NEON, ARM CRC32) are compile-guarded in `include/xylovane/platform.hpp` but
   have not been built or benchmarked on Apple hardware here.
@@ -199,4 +247,4 @@ Start at [docs/README.md](docs/README.md). Shortest path:
 
 No licence file has been added yet, so this code is not licensed for reuse.
 That is a decision for the repository owner, not something this project can
-assume. See `CHANGELOG.md` for what 0.1.0 contains.
+assume. See `CHANGELOG.md` for what each version contains.

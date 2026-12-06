@@ -102,7 +102,7 @@ often as it likes.
 | Function | Notes |
 |---|---|
 | `const char* last_error_message()` | Thread-local; valid until the next call on the same thread |
-| `const char* bridge_version()` | Version string of the bridge |
+| `const char* bridge_version()` | Version string, e.g. `xylovane-bridge 0.2.0 (format v1)`; the number comes from `PROJECT_VERSION` in `CMakeLists.txt`, so it cannot drift |
 
 ## Linking
 

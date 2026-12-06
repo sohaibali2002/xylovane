@@ -1,19 +1,26 @@
 # `xylovane_cli` reference
 
-The CLI judge exercises the data layer from a shell. It is built when
-`XYLOVANE_BUILD_BENCHMARKS=ON` (the default) and lands at `build/xylovane_cli`.
+The CLI judge exercises the data layer and the execution engine from a shell.
+It is built when `XYLOVANE_BUILD_BENCHMARKS=ON` (the default) and lands at
+`build/xylovane_cli`.
 
 ## Synopsis
 
 Running it with no arguments prints usage to stderr and exits `2`:
 
 ```
-xylovane_cli - storage and generation judge
+xylovane_cli - storage, generation and execution judge
   gen bars  <path> <rows> [--threads N] [--seed N]
   gen ticks <path> <rows> [--threads N] [--seed N]
+            [--ticks-per-bar N] [--bar-seconds F]
   info <path>
   scan <path> [--verify]
   bench [--bars N] [--ticks N] [--dir PATH] [--threads N]
+  backtest <path> [--strategy ema_cross|mean_reversion]
+                  [--feed-latency-us N] [--order-latency-us N]
+                  [--jitter-us N] [--slippage-bps F]
+                  [--taker-fee-bps F] [--maker-fee-bps F]
+                  [--cash F] [--seed N]
 ```
 
 ## Exit codes
@@ -24,6 +31,9 @@ xylovane_cli - storage and generation judge
 | `1` | The operation failed: file missing, mapping refused, corrupt dataset, generation error |
 | `2` | Usage error: unknown command, missing argument, `rows` not a positive integer |
 
+`backtest` exits `1` when a run fails or reports invariant violations, `2` on a
+usage error (unknown flag, unknown strategy, negative latency).
+
 Failures print a `… failed: <status> (<detail>)` line to stderr, for example:
 
 ```
@@ -33,7 +43,7 @@ info failed: cannot open file (open failed: No such file or directory)
 ## `gen`
 
 ```
-xylovane_cli gen <bars|ticks> <path> <rows> [--threads N] [--seed N]
+xylovane_cli gen <bars|ticks> <path> <rows> [options]
 ```
 
 Writes a new dataset atomically. `rows` must be greater than zero. If the path
@@ -44,10 +54,16 @@ untouched and the temp file is removed.
 |---|---|---|
 | `--threads N` | `0` | Worker threads; `0` means "one per hardware thread" |
 | `--seed N` | per-kind default | Seed for the generator; `0` is a valid explicit seed |
+| `--ticks-per-bar N` | `8` | Ticks per synthetic bar (ticks only); spacing is `bar interval / N` |
+| `--bar-seconds F` | `60` | Bar interval (ticks only); 60 s with 8 ticks gives 7.5 s spacing |
 
 Defaults when `--seed` is omitted: `bars` uses `0x9E3779B97F4A7C15`, `ticks`
 uses `0x51ED270B3A9C0FF1`. Options are read as `name value` pairs after `rows`;
 unrecognised flags are ignored, a flag with no value is ignored.
+
+Quote ticks carry `quote_size_multiplier` (10) times a single print's size, so
+one trade does not empty the visible level; a feed with one-print depth would
+reject nearly every taker order.
 
 On success it prints one line:
 
@@ -136,3 +152,55 @@ followed by the `scan` block for each file.
 `arch` reports `apple-silicon` when the build targeted arm64 macOS and
 `portable fallback` otherwise. `cache line` is the value of
 `xylovane::kCacheLine` for the build.
+
+## `backtest`
+
+```
+xylovane_cli backtest <path> [--strategy ema_cross|mean_reversion]
+                       [--feed-latency-us N] [--order-latency-us N]
+                       [--jitter-us N] [--slippage-bps F]
+                       [--taker-fee-bps F] [--maker-fee-bps F]
+                       [--cash F] [--seed N]
+```
+
+Maps a dataset, picks the run mode from its schema (a close column means bars,
+otherwise ticks), runs the matching reference strategy through the execution
+engine and prints one report. `--strategy` defaults to `auto`, which is the
+strategy that matches the dataset; naming the other one is refused with exit `2`
+rather than silently producing a meaningless run.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--strategy` | `auto` | `ema_cross` (bars) or `mean_reversion` (ticks) |
+| `--feed-latency-us` | `20` | Feed delay added to the engine clock |
+| `--order-latency-us` | `50` | Decision-to-live delay per order |
+| `--jitter-us` | `0` | Uniform per-order jitter `[0, jitter]`, seeded |
+| `--slippage-bps` | `0` | Adverse move on taker fills |
+| `--taker-fee-bps` | `0` | Fee on aggressive fills |
+| `--maker-fee-bps` | `0` | Fee on fills of resting orders |
+| `--cash` | `1000000` | Starting cash |
+| `--seed` | engine default | Seed for latency jitter |
+
+Output, from a 5,000,000-tick dataset with 1 ms spacing:
+
+```
+dataset   : /tmp/xv.dense (ticks, 5000000 events)
+strategy  : mean_reversion
+engine    : feed 20.0 us, order 200.0 us, jitter 3000.0 us
+execution : slippage 0.00 bps, taker fee 0.50 bps, maker fee 0.00 bps
+throughput: 34433995 events/s in 0.145 s
+orders    : 35616 submitted, 13272 filled, 11210 rejected, 11134 cancelled
+fills     : 24298 (11026 left a remainder)
+latency   : p50 2000.0 us, p99 4000.0 us, p99.9 4000.0 us, max 4000.0 us (24298 samples)
+equity    : 1000000.00 -> 803828.00 (-19.617 %)
+ledger    : realized -135578.77, unrealized -18.76, fees 60574.47, position 375.180348
+risk      : n/a (run spans 1.389 h, under a day; annualising would invent information)
+drawdown  : 19.618 %
+trades    : 14726 closing fills, win rate 22.38 %, profit factor 0.152
+invariants: 0 violations
+```
+
+`risk` prints `n/a` when the run spans less than a day. What each line means, and
+how to choose the knobs, is in
+[how-to/backtest.md](../how-to/backtest.md); the definitions are in the
+[portfolio reference](portfolio-and-metrics.md).

@@ -41,11 +41,11 @@ ctest --test-dir build --output-on-failure
 The suite prints one `PASS` line per case; a clean run ends with
 
 ```
-12507 checks · 0 failed cases · 0 failed checks
+27052 checks · 0 failed cases · 0 failed checks
 ```
 
 Two stricter configurations are worth running before pushing a change that
-touches the store or the generator:
+touches the store, the generator, the engine or the portfolio:
 
 ```sh
 cmake -S . -B build-werror -DCMAKE_BUILD_TYPE=Release -DXYLOVANE_WARNINGS_AS_ERRORS=ON
@@ -56,7 +56,7 @@ cmake --build build-asan -j && ./build-asan/xylovane_tests
 ```
 
 Both were run on Linux x86_64 (GCC 13): compile clean with `-Werror`, and
-12,507 checks pass under ASan + UBSan. Keep the sanitizer build in
+27,052 checks pass under ASan + UBSan. Keep the sanitizer build in
 `RelWithDebInfo`; the sanitizers need line information to be useful.
 
 ## Run one test case

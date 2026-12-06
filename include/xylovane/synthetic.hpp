@@ -38,6 +38,10 @@ struct SyntheticTicksParams {
   double mean_reversion = 40.0;  // pull back to the anchor, per year
   double spread_bps = 1.5;
   double base_trade_size = 100.0;
+  // Resting size on a quote tick is this many times a single print: one trade
+  // must not empty the visible level, or every taker order would be rejected
+  // against a book the feed never refills.
+  double quote_size_multiplier = 10.0;
   double tick_size = 0.01;
   std::int64_t start_ts_ns = 1'700'000'000'000'000'000LL;
   std::int64_t bar_interval_ns = 60'000'000'000LL;

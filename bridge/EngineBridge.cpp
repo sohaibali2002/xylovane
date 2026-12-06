@@ -321,6 +321,12 @@ double progress_fraction() {
 // ------------------------------------------------------------ diagnostics --
 const char* last_error_message() { return t_last_error.c_str(); }
 
-const char* bridge_version() { return "xylovane-bridge 0.1.0 (format v1)"; }
+#ifndef XYLOVANE_PROJECT_VERSION
+#define XYLOVANE_PROJECT_VERSION "dev"  // set by CMake; see CMakeLists.txt
+#endif
+
+const char* bridge_version() {
+  return "xylovane-bridge " XYLOVANE_PROJECT_VERSION " (format v1)";
+}
 
 }  // namespace xylovane_bridge
