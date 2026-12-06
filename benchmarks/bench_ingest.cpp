@@ -11,6 +11,7 @@
 //                              [--taker-fee-bps F] [--maker-fee-bps F]
 //                              [--cash F] [--seed N]
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -25,7 +26,11 @@
 #include "xylovane/platform.hpp"
 #include "xylovane/records.hpp"
 #include "xylovane/strategies.hpp"
+#include "xylovane/strategy_ast.hpp"
+#include "xylovane/sweep.hpp"
 #include "xylovane/synthetic.hpp"
+#include "xylovane/thread_pool.hpp"
+#include "xylovane/validation.hpp"
 
 namespace {
 
@@ -111,7 +116,13 @@ int usage() {
                "                  [--feed-latency-us N] [--order-latency-us N]\n"
                "                  [--jitter-us N] [--slippage-bps F]\n"
                "                  [--taker-fee-bps F] [--maker-fee-bps F]\n"
-               "                  [--cash F] [--seed N]\n");
+               "                  [--cash F] [--seed N]\n"
+               "  sweep <path> [--fast A:B:S] [--slow A:B:S] [--alloc F]\n"
+               "               [--threads N] [--long-only] [--trials N]\n"
+               "               [--mc-paths N] [--top N] [--cash F] [--seed N]\n"
+               "  walk-forward <path> --train ROWS [--holdout ROWS] [--step ROWS]\n"
+               "               [--fast A:B:S] [--slow A:B:S] [--threads N]\n"
+               "               [--long-only] [--slippage-bps F]\n");
   return 2;
 }
 
@@ -528,6 +539,317 @@ int cmd_bench(int argc, char** argv) {
 
 }  // namespace
 
+// ---------------------------------------------------------- sweeps -------
+// Command line over the library's sweep and walk-forward. The CLI prints what
+// the library computed and adds no statistics of its own: every Sharpe, DSR
+// and percentile below comes from sweep.hpp / validation.hpp.
+namespace {
+
+bool parse_axis(const char* text, xylovane::SweepAxis& axis) {
+  // "first:last:step", all positive integers.
+  unsigned first = 0;
+  unsigned last = 0;
+  unsigned step = 0;
+  if (text == nullptr || std::sscanf(text, "%u:%u:%u", &first, &last, &step) != 3) {
+    return false;
+  }
+  if (first == 0 || last < first || step == 0) return false;
+  axis.first = first;
+  axis.last = last;
+  axis.step = step;
+  return true;
+}
+
+}  // namespace
+
+int cmd_sweep(int argc, char** argv) {
+  if (argc < 3) return usage();
+  const std::string path = argv[2];
+
+  xylovane::SweepSpec spec;
+  xylovane::AstStrategyConfig strategy_config;
+  bool long_only = false;
+  std::uint32_t threads = 0;
+  std::uint32_t trials = 0;  // 0 = the grid size
+  std::uint32_t mc_paths = 1000;
+  int top = 5;
+
+  for (int i = 3; i < argc; ++i) {
+    const char* flag = argv[i];
+    if (i + 1 >= argc) {
+      std::fprintf(stderr, "sweep: %s needs a value\n", flag);
+      return 2;
+    }
+    const char* value = argv[i + 1];
+    if (std::strcmp(flag, "--fast") == 0) {
+      if (!parse_axis(value, spec.fast)) {
+        std::fprintf(stderr, "sweep: --fast wants first:last:step\n");
+        return 2;
+      }
+      ++i;
+    } else if (std::strcmp(flag, "--slow") == 0) {
+      if (!parse_axis(value, spec.slow)) {
+        std::fprintf(stderr, "sweep: --slow wants first:last:step\n");
+        return 2;
+      }
+      ++i;
+    } else if (std::strcmp(flag, "--alloc") == 0) {
+      strategy_config.allocation = parse_double(value, strategy_config.allocation);
+      ++i;
+    } else if (std::strcmp(flag, "--threads") == 0) {
+      threads = static_cast<std::uint32_t>(parse_u64(value, 0));
+      ++i;
+    } else if (std::strcmp(flag, "--trials") == 0) {
+      trials = static_cast<std::uint32_t>(parse_u64(value, 0));
+      ++i;
+    } else if (std::strcmp(flag, "--mc-paths") == 0) {
+      mc_paths = static_cast<std::uint32_t>(parse_u64(value, mc_paths));
+      ++i;
+    } else if (std::strcmp(flag, "--top") == 0) {
+      top = static_cast<int>(parse_u64(value, 5));
+      ++i;
+    } else if (std::strcmp(flag, "--cash") == 0) {
+      spec.execution.portfolio.initial_cash = parse_double(value, 1'000'000.0);
+      ++i;
+    } else if (std::strcmp(flag, "--slippage-bps") == 0) {
+      spec.execution.slippage_bps = parse_double(value, 0.0);
+      ++i;
+    } else if (std::strcmp(flag, "--taker-fee-bps") == 0) {
+      spec.execution.taker_fee_bps = parse_double(value, 0.0);
+      ++i;
+    } else if (std::strcmp(flag, "--seed") == 0) {
+      spec.execution.latency_seed = parse_u64(value, spec.execution.latency_seed);
+      ++i;
+    } else if (std::strcmp(flag, "--long-only") == 0) {
+      long_only = true;
+    } else {
+      std::fprintf(stderr, "sweep: unknown option %s\n", flag);
+      return 2;
+    }
+  }
+
+  xylovane::StoreResult opened = xylovane::MappedDataset::open(path);
+  if (!opened.ok()) {
+    std::fprintf(stderr, "sweep: cannot open %s: %s (%s)\n", path.c_str(),
+                 xylovane::status_message(opened.status), opened.message.c_str());
+    return 1;
+  }
+  const xylovane::MappedDataset& dataset = *opened.dataset;
+
+  // A bars file carries a close column (the fourth price role); a ticks file
+  // does not. The mode is read from the schema, never guessed.
+  spec.mode = dataset.find_role(xylovane::ColumnRole::price, 3) >= 0
+                  ? xylovane::RunMode::bars
+                  : xylovane::RunMode::ticks;
+  spec.long_only = long_only;
+  spec.strategy = strategy_config;
+
+  const std::uint64_t cells = spec.fast.count() * spec.slow.count();
+  if (cells == 0) {
+    std::fprintf(stderr, "sweep: empty grid\n");
+    return 2;
+  }
+
+  std::vector<xylovane::SweepPoint> points(static_cast<std::size_t>(cells));
+  std::atomic<std::uint64_t> progress{0};
+  spec.progress_done = &progress;
+
+  xylovane::ThreadPool pool(threads);
+  std::fprintf(stderr, "sweep: %llu combinations on %u threads ...\n",
+               static_cast<unsigned long long>(cells), pool.size());
+  const xylovane::SweepReport report =
+      xylovane::run_sweep(dataset, pool, spec, points);
+
+  std::printf("dataset    : %s (%s, %llu events)\n", path.c_str(),
+              spec.mode == xylovane::RunMode::bars ? "bars" : "ticks",
+              static_cast<unsigned long long>(dataset.rows()));
+  std::printf("grid       : fast %u..%u step %u x slow %u..%u step %u = %llu\n",
+              spec.fast.first, spec.fast.last, spec.fast.step, spec.slow.first,
+              spec.slow.last, spec.slow.step,
+              static_cast<unsigned long long>(cells));
+  std::printf("runtime    : %llu backtested in %.2f s (%.1f runs/s)\n",
+              static_cast<unsigned long long>(report.completed), report.wall_seconds,
+              report.wall_seconds > 0.0
+                  ? static_cast<double>(report.completed) / report.wall_seconds
+                  : 0.0);
+  std::printf("invariants : %llu violations\n",
+              static_cast<unsigned long long>(report.invariant_violations));
+  if (!report.has_best) {
+    std::printf("result     : no combination produced a tradeable run\n");
+    return report.cancelled ? 130 : 0;
+  }
+
+  // Rank by score once, print the head of the list with stability.
+  std::vector<std::uint32_t> order(static_cast<std::size_t>(cells));
+  for (std::uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::partial_sort(order.begin(), order.begin() + std::min<std::size_t>(top, order.size()),
+                    order.end(),
+                    [&points](std::uint32_t a, std::uint32_t b) {
+                      return xylovane::sweep_score(points[a].metrics) >
+                             xylovane::sweep_score(points[b].metrics);
+                    });
+
+  const xylovane::SweepPoint& best = points[report.best];
+  const xylovane::Metrics& m = best.metrics;
+  std::printf("\nbest       : fast %u slow %u\n", best.fast, best.slow);
+  std::printf("  equity   : %.2f -> %.2f (%+.3f %%)\n", m.initial_equity,
+              m.final_equity, m.total_return * 100.0);
+  std::printf("  risk     : sharpe %.3f, sortino %.3f, max drawdown %.3f %%\n",
+              m.sharpe, m.sortino, m.max_drawdown * 100.0);
+  std::printf("  trades   : %llu fills, win rate %.2f %%, profit factor %.3f\n",
+              static_cast<unsigned long long>(m.fills), m.win_rate * 100.0,
+              m.profit_factor);
+  std::printf("  stability: %.2f (neighbour support; heuristic, not a probability)\n",
+              best.stability);
+
+  // Validation of the winner. Re-running it into a kept arena is what gives the
+  // curve the bootstrap needs; the sweep itself never copied a curve.
+  const std::size_t arena_bytes =
+      xylovane::execution_arena_bytes(dataset.rows(), spec.execution);
+  xylovane::ArenaAllocator arena(arena_bytes);
+  if (arena.valid()) {
+    xylovane::AstProgram program = xylovane::make_ema_cross_program(
+        static_cast<std::uint16_t>(best.fast),
+        static_cast<std::uint16_t>(best.slow));
+    xylovane::AstStrategy strategy(program, strategy_config);
+    const xylovane::BacktestResult run = xylovane::run_bars_in_arena(
+        dataset, strategy, spec.execution, arena);
+    std::vector<double> scratch(run.equity_curve.size(), 0.0);
+    xylovane::ValidationConfig validation;
+    validation.monte_carlo_paths = mc_paths;
+    validation.trials = trials != 0 ? trials
+                                    : static_cast<std::uint32_t>(report.completed);
+    const xylovane::ValidationReport vr = xylovane::validate_curve(
+        run.equity_curve, run.equity_timestamps, scratch, validation);
+    if (vr.valid) {
+      std::printf(
+          "  deflated : sharpe %.3f per sample, DSR %.3f against %u trials "
+          "(expected max %.3f)\n",
+          vr.sharpe_per_sample, vr.deflated_sharpe, vr.trials,
+          vr.expected_max_sharpe);
+      std::printf(
+          "  bootstrap: max drawdown p50 %.2f %%, p95 %.2f %%, p99 %.2f %% "
+          "(%u paths)\n",
+          vr.drawdown_p50 * 100.0, vr.drawdown_p95 * 100.0, vr.drawdown_p99 * 100.0,
+          vr.paths);
+      std::printf("             terminal return p05 %.2f %%, p50 %.2f %%, p95 %.2f %%\n",
+                  vr.terminal_p05 * 100.0, vr.terminal_p50 * 100.0,
+                  vr.terminal_p95 * 100.0);
+    } else {
+      std::printf("  validation: curve too short for the analysis\n");
+    }
+  }
+
+  std::printf("\ntop %d    : fast slow  sharpe  return %%  maxdd %%  stability  fills\n",
+              top);
+  for (std::size_t i = 0; i < std::min<std::size_t>(top, order.size()); ++i) {
+    const xylovane::SweepPoint& point = points[order[i]];
+    if (point.skipped || point.cancelled) continue;
+    std::printf("            %4u %4u  %6.3f  %+8.3f  %7.3f  %9.2f  %5llu\n",
+                point.fast, point.slow, point.metrics.sharpe,
+                point.metrics.total_return * 100.0,
+                point.metrics.max_drawdown * 100.0, point.stability,
+                static_cast<unsigned long long>(point.metrics.fills));
+  }
+  if (report.cancelled) std::printf("\nsweep cancelled before the grid finished\n");
+  return 0;
+}
+
+int cmd_walk_forward(int argc, char** argv) {
+  if (argc < 3) return usage();
+  const std::string path = argv[2];
+
+  xylovane::WalkForwardSpec spec;
+  std::uint32_t threads = 0;
+  for (int i = 3; i < argc; ++i) {
+    const char* flag = argv[i];
+    if (std::strcmp(flag, "--long-only") == 0) {
+      spec.sweep.long_only = true;
+      continue;
+    }
+    if (i + 1 >= argc) {
+      std::fprintf(stderr, "walk-forward: %s needs a value\n", flag);
+      return 2;
+    }
+    const char* value = argv[i + 1];
+    if (std::strcmp(flag, "--train") == 0) {
+      spec.train_rows = parse_u64(value, 0);
+    } else if (std::strcmp(flag, "--holdout") == 0) {
+      spec.holdout_rows = parse_u64(value, 0);
+    } else if (std::strcmp(flag, "--step") == 0) {
+      spec.step_rows = parse_u64(value, 0);
+    } else if (std::strcmp(flag, "--fast") == 0) {
+      if (!parse_axis(value, spec.sweep.fast)) return 2;
+    } else if (std::strcmp(flag, "--slow") == 0) {
+      if (!parse_axis(value, spec.sweep.slow)) return 2;
+    } else if (std::strcmp(flag, "--threads") == 0) {
+      threads = static_cast<std::uint32_t>(parse_u64(value, 0));
+    } else if (std::strcmp(flag, "--slippage-bps") == 0) {
+      spec.sweep.execution.slippage_bps = parse_double(value, 0.0);
+    } else if (std::strcmp(flag, "--taker-fee-bps") == 0) {
+      spec.sweep.execution.taker_fee_bps = parse_double(value, 0.0);
+    } else {
+      std::fprintf(stderr, "walk-forward: unknown option %s\n", flag);
+      return 2;
+    }
+    ++i;
+  }
+  if (spec.train_rows == 0) {
+    std::fprintf(stderr, "walk-forward: --train <rows> is required\n");
+    return 2;
+  }
+
+  xylovane::StoreResult opened = xylovane::MappedDataset::open(path);
+  if (!opened.ok()) {
+    std::fprintf(stderr, "walk-forward: cannot open %s: %s (%s)\n", path.c_str(),
+                 xylovane::status_message(opened.status), opened.message.c_str());
+    return 1;
+  }
+  const xylovane::MappedDataset& dataset = *opened.dataset;
+
+  xylovane::ThreadPool pool(threads);
+  const xylovane::WalkForwardReport report =
+      xylovane::run_walk_forward(dataset, pool, spec);
+
+  if (report.windows.empty()) {
+    std::printf("walk-forward: dataset too short for train %llu + holdout %llu\n",
+                static_cast<unsigned long long>(spec.train_rows),
+                static_cast<unsigned long long>(spec.holdout_rows == 0
+                                                    ? spec.step_rows == 0
+                                                          ? spec.train_rows
+                                                          : spec.step_rows
+                                                    : spec.holdout_rows));
+    return 1;
+  }
+
+  std::printf("dataset    : %s (%llu events)\n", path.c_str(),
+              static_cast<unsigned long long>(dataset.rows()));
+  std::printf("windows    : %zu, %llu backtests in %.2f s\n", report.windows.size(),
+              static_cast<unsigned long long>(report.combinations),
+              report.wall_seconds);
+  std::printf("\n  train                test                 fast slow  "
+              "in-sharpe  oos-return %%  oos-dd %%\n");
+  for (const auto& window : report.windows) {
+    std::printf("  [%6llu, %6llu)  [%6llu, %6llu)  %4u %4u  %9.3f  %+11.3f  %8.3f\n",
+                static_cast<unsigned long long>(window.train_begin),
+                static_cast<unsigned long long>(window.train_end),
+                static_cast<unsigned long long>(window.test_begin),
+                static_cast<unsigned long long>(window.test_end), window.fast,
+                window.slow, window.in_sample_sharpe,
+                window.out_of_sample.total_return * 100.0,
+                window.out_of_sample.max_drawdown * 100.0);
+  }
+  std::printf("\nout-of-sample: compounded %+.3f %%, mean sharpe %.3f, "
+              "%u/%zu profitable windows\n",
+              report.compounded_out_of_sample * 100.0,
+              report.mean_out_of_sample_sharpe, report.profitable_windows,
+              report.windows.size());
+  std::printf("note         : this is one path through one synthetic market "
+              "model; it is not evidence of an edge\n");
+  if (report.cancelled) std::printf("walk-forward cancelled early\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) return usage();
   const std::string command = argv[1];
@@ -542,5 +864,7 @@ int main(int argc, char** argv) {
   }
   if (command == "bench") return cmd_bench(argc, argv);
   if (command == "backtest") return cmd_backtest(argc, argv);
+  if (command == "sweep") return cmd_sweep(argc, argv);
+  if (command == "walk-forward") return cmd_walk_forward(argc, argv);
   return usage();
 }

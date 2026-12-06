@@ -9,6 +9,100 @@ version (`v1`) recorded in every dataset header.
 Nothing yet. Add a line here for a change that is committed but not released,
 then move it under the version heading when the version is cut.
 
+## 0.3.0 — 2026-12-06
+
+Parallelism, parameter search and statistics. The on-disk format is unchanged
+(`v1`): every dataset from 0.1.0 and 0.2.0 still opens.
+
+### Added
+
+- **Work-stealing thread pool** (`thread_pool.hpp`, `thread_pool.cpp`): one
+  lock-free bounded ring per worker (Vyukov MPMC), owner drains its own ring
+  first and steals from the others, futex parking after a bounded spin, exact
+  completion counting so `wait_idle()` cannot return early, and cancellation
+  that drains queued work instead of hanging. `shared_pool()` is process-wide;
+  `pool_for(n)` caches a smaller pool so `--threads 2` means two workers.
+- **Generation on the pool**: `src/synthetic.cpp` no longer creates and joins
+  `std::thread`s per call; chunks are submitted to the pool and the result stays
+  deterministic for every thread count (chunk-seeded RNG unchanged).
+- **Strategy AST** (`strategy_ast.hpp`, `strategy_ast.cpp`): a flat 64-node
+  expression program with four rule slots, evaluated in one forward pass.
+  Operators cover price leaves, six indicator series, arithmetic, comparisons,
+  cross-above/cross-below and logic. NaN operands make every comparison false,
+  so warm-up cannot fire a rule. Builders: `make_ema_cross_program`,
+  `make_rsi_program`. A strategy that cannot start reports
+  `RunStatus::unknown_schema` rather than trading nothing.
+- **Grid sweep** (`sweep.hpp`, `sweep.cpp`): two-axis fast/slow EMA search over
+  the pool, one lane per worker pulling from an atomic cursor, one reused arena
+  per worker, live progress counter, cancellation, neighbourhood stability and a
+  deterministic ranking (`sweep_score`).
+- **Walk-forward**: rolling in-sample optimisation followed by an out-of-sample
+  run per window; windows with no tradeable point are recorded with `ok=false`
+  rather than skipped silently.
+- **Validation** (`validation.hpp`, `validation.cpp`): normal CDF/quantile,
+  sample skewness and kurtosis, per-sample Sharpe, deflated Sharpe ratio (the
+  single-trial case is handled explicitly instead of dividing by a 0-quantile),
+  circular block bootstrap of maximum drawdown and terminal return, drawdown
+  helpers. Reproducible from the seed; no allocation beyond caller scratch.
+- **Windowed and arena-reusing runs** (`engine.hpp`): `RunRange`,
+  `run_bars_in_arena`, `run_ticks_in_arena`, `execution_arena_bytes`, and
+  `BacktestResult::equity_curve` / `equity_timestamps` published only when the
+  arena outlives the call.
+- **CLI**: `sweep` and `walk-forward` subcommands, both printing the deflated
+  Sharpe next to the Sharpe and the bootstrap percentiles next to the observed
+  drawdown.
+- **Bridge**: `backtest_run`, `backtest_validate`, async `sweep_start` /
+  `sweep_cancel` / `sweep_state` / `sweep_done` / `sweep_total` /
+  `sweep_fraction`, `sweep_entry_at`, `sweep_best_index`,
+  `sweep_best_equity_curve`, all POD or raw pointers.
+- **Documentation**: `reference/thread-pool.md`, `reference/strategy-ast.md`,
+  `reference/sweep-and-walk-forward.md`, `reference/validation.md`, plus CLI,
+  C++ API and bridge reference updates.
+- **Verification suite**: 90 cases / 35,276 checks, adding pool correctness and
+  cancellation, AST node semantics, sweep coverage/determinism/cancellation,
+  walk-forward windows, and the validation helpers and bootstrap.
+
+### Fixed
+
+- A windowed run sized its arena by the window length while the strategy
+  allocates indicator columns for every dataset row; the arena was exhausted,
+  `on_start` returned, and the run reported `ok` with no fills. The arena is now
+  budgeted by dataset rows, and a strategy that is not ready after `on_start`
+  reports `unknown_schema`.
+
+### Changed
+
+- `bridge_version()` now reports 0.3.0 from `PROJECT_VERSION`; no hard-coded
+  version string remains.
+- Generation keeps its thread-count semantics but no longer pays thread
+  creation per call.
+
+### Verified
+
+- Linux x86_64, GCC 13, CMake 4.5.1, Release with LTO: build clean, 90 cases /
+  35,276 checks pass; the same suite passes with
+  `-DXYLOVANE_WARNINGS_AS_ERRORS=ON` and with `-DXYLOVANE_ENABLE_SANITIZERS=ON`
+  (ASan + UBSan, zero reports).
+- `sweep` on 200,000 generated bars: 35 combinations in 0.05 s, `0 violations`,
+  DSR 0.016 against 35 trials, bootstrap percentiles printed.
+- `walk-forward` on the same dataset: 4 windows, 52 backtests, compounded
+  out-of-sample -8.513 %, 2/4 profitable windows.
+
+### Known limitations
+
+- Walk-forward compounds the out-of-sample returns of windows that overlap in
+  regime; it reduces selection bias, it does not remove it, and one synthetic
+  path is not evidence of an edge.
+- Stability is a neighbourhood heuristic on the grid, not a probability.
+- The bootstrap preserves block-length dependence of the sample, not the market
+  process that produced it.
+- Indicator columns are rebuilt per sweep combination; a cached warm-up would
+  speed short-window sweeps but is not implemented.
+- Apple Silicon is still compile-guarded and unmeasured; the pool sets no QoS.
+- The bridge's sweep/backtest surface compiles but has no automated test in this
+  repository; only the CLI paths are exercised.
+- No licence file.
+
 ## 0.2.0 — 2026-12-06
 
 The engine core: from "a store of market data" to "a backtest you can run".

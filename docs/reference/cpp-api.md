@@ -215,10 +215,17 @@ invalid memory. Formulas, tolerances and the SIMD dispatch are on the
 
 ## `engine.hpp`
 
-`MarketEvent`, `ExecutionConfig`, `LatencyStats`, `RunStatus`, `BacktestResult`,
-`StrategyContext`, `StrategyConcept`, `ExecutionEngine`, `run_bars<Strategy>`,
-`run_ticks<Strategy>`. Full field tables are on the
-[engine reference](engine-api.md).
+`MarketEvent`, `ExecutionConfig`, `RunRange`, `LatencyStats`, `RunStatus`,
+`BacktestResult`, `StrategyContext`, `StrategyConcept`, `ExecutionEngine`,
+`run_bars<Strategy>`, `run_ticks<Strategy>`, plus the windowed and arena-reusing
+forms `run_bars(dataset, strategy, config, RunRange)`,
+`run_bars_in_arena(dataset, strategy, config, arena, range)` and their tick
+equivalents, and `execution_arena_bytes(rows, config)`.
+
+`BacktestResult::equity_curve` / `equity_timestamps` point into the run arena and
+are filled only for an arena-reusing run, where the caller owns that arena; the
+curve of a local-arena run would dangle and is therefore not published. Full
+field tables are on the [engine reference](engine-api.md).
 
 ## `portfolio.hpp`
 
@@ -231,6 +238,32 @@ Accounting equations and metric definitions are on the
 `EmaCrossConfig`/`EmaCrossStrategy` (bars) and
 `MeanReversionConfig`/`MeanReversionStrategy` (ticks): the two reference
 strategies the CLI runs. Demonstrations of the interface, not tuned systems.
+
+## `thread_pool.hpp`
+
+`ThreadPool`, `shared_pool()`, `pool_for(threads)`, `worker_index()`. Persistent
+work-stealing workers with lock-free per-worker rings, futex parking and exact
+completion counting. Contracts and cost model: [thread pool reference](thread-pool.md).
+
+## `strategy_ast.hpp`
+
+`AstOp`, `AstNode`, `AstProgram`, `AstStrategy`, `AstStrategyConfig`,
+`make_ema_cross_program`, `make_rsi_program`. Flat, allocation-free strategy
+programs for sweeps. Rule semantics: [strategy AST reference](strategy-ast.md).
+
+## `sweep.hpp`
+
+`SweepAxis`, `SweepSpec`, `SweepPoint`, `SweepReport`, `run_sweep`,
+`run_sweep_range`, `sweep_score`, `annotate_stability`, `WalkForwardSpec`,
+`WalkForwardWindow`, `WalkForwardReport`, `run_walk_forward`. Grid search and
+rolling walk-forward on the pool: [sweep reference](sweep-and-walk-forward.md).
+
+## `validation.hpp`
+
+`ValidationConfig`, `ValidationReport`, `normal_cdf`, `normal_quantile`,
+`return_skewness`, `return_kurtosis`, `sharpe_per_sample`,
+`deflated_sharpe_ratio`, `validate_curve`, `drawdown_series`, `max_drawdown`.
+Formulas and the honest reading: [validation reference](validation.md).
 
 ## Example
 

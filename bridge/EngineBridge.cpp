@@ -4,11 +4,18 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "xylovane/data_store.hpp"
 #include "xylovane/platform.hpp"
+#include "xylovane/strategy_ast.hpp"
+#include "xylovane/sweep.hpp"
 #include "xylovane/synthetic.hpp"
+#include "xylovane/thread_pool.hpp"
+#include "xylovane/validation.hpp"
 
 namespace xylovane_bridge {
 namespace {
@@ -318,7 +325,402 @@ double progress_fraction() {
   return fraction < 0.0 ? 0.0 : (fraction > 1.0 ? 1.0 : fraction);
 }
 
+// ------------------------------------------------- backtest and sweeps ----
+namespace {
+
+// One job at a time in each category, mirroring the generation pattern: the UI
+// is a single viewer, and a second concurrent sweep would only fight for the
+// same arena memory.
+struct LastBacktest {
+  std::unique_ptr<xylovane::ArenaAllocator> arena;
+  xylovane::BacktestResult result;
+  xylovane::AstProgram program;
+  double* scratch = nullptr;              // validation returns
+  std::size_t scratch_capacity = 0;
+};
+
+LastBacktest g_backtest;
+
+struct SweepJob {
+  std::thread thread;
+  std::atomic<std::int32_t> state{0};     // kStateIdle/Running/Done/Failed + 4 cancelled
+  std::atomic<std::uint64_t> done{0};
+  std::atomic<std::uint64_t> total{0};
+  std::atomic<bool> cancel{false};
+  std::atomic<xylovane::ThreadPool*> pool{nullptr};
+
+  std::vector<xylovane::SweepPoint> points;
+  xylovane::SweepSpec spec;
+  xylovane::SweepReport report;
+  std::vector<double> scratch;
+  std::unique_ptr<xylovane::ArenaAllocator> curve_arena;
+  std::span<const double> best_curve{};
+  double best_deflated_sharpe = 0.0;
+  std::string error;
+};
+
+SweepJob g_sweep;
+constexpr std::int32_t kStateCancelled = 4;
+
+// Join a finished sweep before the process unloads the library. Declared after
+// g_sweep so it is destroyed first.
+struct SweepJoiner {
+  ~SweepJoiner() {
+    if (g_sweep.thread.joinable()) {
+      g_sweep.cancel.store(true);
+      if (auto* pool = g_sweep.pool.load()) pool->request_cancel();
+      g_sweep.thread.join();
+    }
+  }
+} g_sweep_joiner;
+
+xylovane::ExecutionConfig execution_from(const double initial_cash,
+                                         const double slippage_bps,
+                                         const double taker_fee_bps,
+                                         const double maker_fee_bps,
+                                         const std::int64_t feed_ns,
+                                         const std::int64_t order_ns,
+                                         const std::uint64_t seed) {
+  xylovane::ExecutionConfig config;
+  config.portfolio.initial_cash = initial_cash;
+  config.slippage_bps = slippage_bps;
+  config.taker_fee_bps = taker_fee_bps;
+  config.maker_fee_bps = maker_fee_bps;
+  config.feed_latency_ns = feed_ns;
+  config.order_latency_ns = order_ns;
+  config.latency_seed = seed;
+  return config;
+}
+
+void fill_summary(const xylovane::BacktestResult& result,
+                  BacktestSummary* out) {
+  const xylovane::Metrics& m = result.metrics;
+  out->status = static_cast<std::int32_t>(result.status);
+  out->annualised = m.annualised ? 1 : 0;
+  out->valid = m.valid ? 1 : 0;
+  out->invariant_violations = static_cast<std::int32_t>(result.invariant_violations);
+  out->initial_equity = m.initial_equity;
+  out->final_equity = m.final_equity;
+  out->final_position = result.final_position;
+  out->total_return = m.total_return;
+  out->cagr = m.cagr;
+  out->annualized_volatility = m.annualized_volatility;
+  out->sharpe = m.sharpe;
+  out->sortino = m.sortino;
+  out->calmar = m.calmar;
+  out->max_drawdown = m.max_drawdown;
+  out->win_rate = m.win_rate;
+  out->profit_factor = m.profit_factor;
+  out->fees_paid = m.fees_paid;
+  out->fills = static_cast<std::int64_t>(m.fills);
+  out->closing_fills = static_cast<std::int64_t>(m.closing_fills);
+  out->orders_submitted = static_cast<std::int64_t>(result.orders_submitted);
+  out->events = static_cast<std::int64_t>(result.events);
+  out->equity_samples = static_cast<std::int64_t>(result.equity_curve.size());
+  out->p50_latency_ns = result.latency.p50_ns;
+  out->p99_latency_ns = result.latency.p99_ns;
+  out->wall_seconds = result.wall_seconds;
+}
+
+}  // namespace
+
+Status backtest_run(const DatasetHandle* handle, const BacktestConfig* config,
+                    BacktestSummary* out_summary) {
+  clear_error();
+  auto* impl = impl_of(handle);
+  if (impl == nullptr || !impl->dataset || config == nullptr ||
+      out_summary == nullptr) {
+    set_error("backtest_run: invalid argument");
+    return Status::invalid_argument;
+  }
+  if (config->fast_period <= 0 || config->slow_period <= config->fast_period) {
+    set_error("backtest_run: need 0 < fast_period < slow_period");
+    return Status::invalid_argument;
+  }
+  if (!(config->allocation > 0.0 && config->allocation <= 1.0)) {
+    set_error("backtest_run: allocation must be in (0, 1]");
+    return Status::invalid_argument;
+  }
+
+  const xylovane::MappedDataset& dataset = *impl->dataset;
+  const std::uint64_t rows = dataset.rows();
+  const xylovane::ExecutionConfig execution = execution_from(
+      config->initial_cash, config->slippage_bps, config->taker_fee_bps,
+      config->maker_fee_bps, config->latency_feed_ns, config->latency_order_ns,
+      config->seed);
+
+  // One arena for the run, kept as a member so the curve pointer stays valid
+  // for the UI until the next run replaces it.
+  const std::size_t bytes = xylovane::execution_arena_bytes(rows, execution);
+  if (!g_backtest.arena || g_backtest.arena->capacity() < bytes) {
+    g_backtest.arena = std::make_unique<xylovane::ArenaAllocator>(bytes);
+  }
+  if (!g_backtest.arena->valid()) {
+    set_error("backtest_run: out of memory for the run arena");
+    return Status::unsupported;
+  }
+
+  g_backtest.program = xylovane::make_ema_cross_program(
+      static_cast<std::uint16_t>(config->fast_period),
+      static_cast<std::uint16_t>(config->slow_period));
+  xylovane::AstStrategyConfig strategy_config;
+  strategy_config.allocation = config->allocation;
+  strategy_config.allow_short = config->allow_short != 0;
+  xylovane::AstStrategy strategy(g_backtest.program, strategy_config);
+
+  g_backtest.result = xylovane::run_bars_in_arena(dataset, strategy, execution,
+                                                  *g_backtest.arena);
+  fill_summary(g_backtest.result, out_summary);
+  return Status::ok;
+}
+
+const double* backtest_equity_curve(std::int64_t* count_out) {
+  if (count_out != nullptr) {
+    *count_out = static_cast<std::int64_t>(g_backtest.result.equity_curve.size());
+  }
+  return g_backtest.result.equity_curve.data();
+}
+
+const std::int64_t* backtest_equity_timestamps(std::int64_t* count_out) {
+  if (count_out != nullptr) {
+    *count_out = static_cast<std::int64_t>(g_backtest.result.equity_timestamps.size());
+  }
+  return g_backtest.result.equity_timestamps.data();
+}
+
+Status backtest_validate(std::int32_t mc_paths, std::int32_t block_size,
+                         std::int32_t trials, ValidationSummary* out_summary) {
+  clear_error();
+  if (out_summary == nullptr) {
+    set_error("backtest_validate: null summary");
+    return Status::invalid_argument;
+  }
+  const std::span<const double> curve = g_backtest.result.equity_curve;
+  const std::span<const std::int64_t> stamps = g_backtest.result.equity_timestamps;
+  if (curve.empty() || curve.size() != stamps.size()) {
+    set_error("backtest_validate: run a backtest first");
+    return Status::empty;
+  }
+  if (g_backtest.scratch_capacity < curve.size()) {
+    g_backtest.scratch = new double[curve.size()];
+    g_backtest.scratch_capacity = curve.size();
+  }
+
+  xylovane::ValidationConfig config;
+  config.monte_carlo_paths = static_cast<std::uint32_t>(
+      mc_paths < 1 ? 1 : (mc_paths > 4096 ? 4096 : mc_paths));
+  config.block_size = static_cast<std::uint32_t>(block_size < 1 ? 1 : block_size);
+  config.trials = static_cast<std::uint32_t>(trials < 1 ? 1 : trials);
+
+  const xylovane::ValidationReport report = xylovane::validate_curve(
+      curve, stamps, std::span<double>(g_backtest.scratch, curve.size()), config);
+
+  out_summary->valid = report.valid ? 1 : 0;
+  out_summary->trials = static_cast<std::int32_t>(report.trials);
+  out_summary->paths = static_cast<std::int32_t>(report.paths);
+  out_summary->sharpe_per_sample = report.sharpe_per_sample;
+  out_summary->sharpe_annualized = report.sharpe_annualized;
+  out_summary->deflated_sharpe = report.deflated_sharpe;
+  out_summary->expected_max_sharpe = report.expected_max_sharpe;
+  out_summary->drawdown_p50 = report.drawdown_p50;
+  out_summary->drawdown_p95 = report.drawdown_p95;
+  out_summary->drawdown_p99 = report.drawdown_p99;
+  out_summary->terminal_p05 = report.terminal_p05;
+  out_summary->terminal_p50 = report.terminal_p50;
+  out_summary->terminal_p95 = report.terminal_p95;
+  return Status::ok;
+}
+
+namespace {
+
+// Body of the sweep thread. Everything it writes is owned by g_sweep and
+// published before the state flips, so a poller that sees "done" also sees the
+// results (release store here, acquire load in sweep_state).
+void sweep_body(const xylovane::MappedDataset* dataset, std::uint32_t threads) {
+  xylovane::ThreadPool pool(threads);
+  g_sweep.pool.store(&pool);
+
+  xylovane::SweepSpec spec = g_sweep.spec;
+  // The UI's progress counter is the sweep's completion counter: the pool lanes
+  // increment it once per finished combination.
+  spec.progress_done = &g_sweep.done;
+
+  try {
+    g_sweep.report = xylovane::run_sweep(
+        *dataset, pool, spec,
+        std::span<xylovane::SweepPoint>(g_sweep.points.data(), g_sweep.points.size()));
+  } catch (...) {
+    g_sweep.error = "sweep raised an exception";
+    g_sweep.pool.store(nullptr);
+    g_sweep.state.store(kStateFailed, std::memory_order_release);
+    return;
+  }
+  g_sweep.pool.store(nullptr);
+
+  if (pool.cancel_requested() || g_sweep.cancel.load()) {
+    g_sweep.state.store(kStateCancelled, std::memory_order_release);
+    return;
+  }
+  if (!g_sweep.report.has_best) {
+    g_sweep.state.store(kStateDone, std::memory_order_release);
+    return;
+  }
+
+  // Run the winner once more into an arena the bridge keeps, so the UI can
+  // chart the best curve without the sweep having copied every one of them.
+  const xylovane::SweepPoint& best = g_sweep.points[g_sweep.report.best];
+  const std::size_t bytes =
+      xylovane::execution_arena_bytes(dataset->rows(), g_sweep.spec.execution);
+  g_sweep.curve_arena = std::make_unique<xylovane::ArenaAllocator>(bytes);
+  if (g_sweep.curve_arena->valid()) {
+    xylovane::AstProgram program = xylovane::make_ema_cross_program(
+        static_cast<std::uint16_t>(best.fast),
+        static_cast<std::uint16_t>(best.slow));
+    xylovane::AstStrategyConfig config = g_sweep.spec.strategy;
+    xylovane::AstStrategy strategy(program, config);
+    const xylovane::BacktestResult result = xylovane::run_bars_in_arena(
+        *dataset, strategy, g_sweep.spec.execution, *g_sweep.curve_arena);
+    g_sweep.best_curve = result.equity_curve;
+    if (!result.equity_curve.empty()) {
+      // Deflate the winning Sharpe by the number of combinations searched: the
+      // only honest way to present "best of a grid".
+      g_sweep.scratch.assign(result.equity_curve.size(), 0.0);
+      xylovane::ValidationConfig validation;
+      validation.trials = static_cast<std::uint32_t>(g_sweep.report.completed);
+      const xylovane::ValidationReport report = xylovane::validate_curve(
+          result.equity_curve, result.equity_timestamps,
+          std::span<double>(g_sweep.scratch.data(), g_sweep.scratch.size()),
+          validation);
+      g_sweep.best_deflated_sharpe = report.deflated_sharpe;
+    }
+  }
+  g_sweep.state.store(kStateDone, std::memory_order_release);
+}
+
+}  // namespace
+
+Status sweep_start(const DatasetHandle* handle, const SweepConfig* config) {
+  clear_error();
+  auto* impl = impl_of(handle);
+  if (impl == nullptr || !impl->dataset || config == nullptr) {
+    set_error("sweep_start: invalid argument");
+    return Status::invalid_argument;
+  }
+  if (g_sweep.state.load() == kStateRunning) {
+    set_error("sweep_start: a sweep is already running");
+    return Status::invalid_argument;
+  }
+  if (g_sweep.thread.joinable()) g_sweep.thread.join();
+
+  xylovane::SweepSpec spec;
+  spec.fast = {
+      static_cast<std::uint32_t>(config->fast_first < 1 ? 1 : config->fast_first),
+      static_cast<std::uint32_t>(config->fast_last < 1 ? 1 : config->fast_last),
+      static_cast<std::uint32_t>(config->fast_step < 1 ? 1 : config->fast_step)};
+  spec.slow = {
+      static_cast<std::uint32_t>(config->slow_first < 1 ? 1 : config->slow_first),
+      static_cast<std::uint32_t>(config->slow_last < 1 ? 1 : config->slow_last),
+      static_cast<std::uint32_t>(config->slow_step < 1 ? 1 : config->slow_step)};
+  spec.long_only = config->long_only != 0;
+  spec.max_combinations = config->max_combinations < 0
+                              ? 0
+                              : static_cast<std::uint64_t>(config->max_combinations);
+  spec.strategy.allocation = config->allocation;
+  spec.strategy.allow_short = config->long_only == 0;
+  spec.execution = execution_from(config->initial_cash, config->slippage_bps,
+                                  config->taker_fee_bps, config->maker_fee_bps,
+                                  config->latency_feed_ns, config->latency_order_ns,
+                                  config->seed);
+
+  const std::uint64_t cells = spec.fast.count() * spec.slow.count();
+  if (cells == 0) {
+    set_error("sweep_start: empty grid");
+    return Status::invalid_argument;
+  }
+
+  g_sweep.points.assign(static_cast<std::size_t>(cells), xylovane::SweepPoint{});
+  g_sweep.spec = spec;
+  g_sweep.report = xylovane::SweepReport{};
+  g_sweep.best_curve = {};
+  g_sweep.best_deflated_sharpe = 0.0;
+  g_sweep.scratch.clear();
+  g_sweep.error.clear();
+  g_sweep.done.store(0, std::memory_order_relaxed);
+  g_sweep.total.store(cells, std::memory_order_relaxed);
+  g_sweep.cancel.store(false, std::memory_order_relaxed);
+  g_sweep.state.store(kStateRunning, std::memory_order_release);
+
+  const std::uint32_t threads =
+      config->threads <= 0 ? xylovane::ThreadPool::default_thread_count()
+                           : static_cast<std::uint32_t>(config->threads);
+  const xylovane::MappedDataset* dataset = impl->dataset.get();
+  g_sweep.thread = std::thread([dataset, threads]() { sweep_body(dataset, threads); });
+  return Status::ok;
+}
+
+void sweep_cancel() {
+  g_sweep.cancel.store(true, std::memory_order_release);
+  if (auto* pool = g_sweep.pool.load(std::memory_order_acquire)) {
+    pool->request_cancel();
+  }
+}
+
+std::int32_t sweep_state() { return g_sweep.state.load(std::memory_order_acquire); }
+std::uint64_t sweep_done() { return g_sweep.done.load(std::memory_order_relaxed); }
+std::uint64_t sweep_total() { return g_sweep.total.load(std::memory_order_relaxed); }
+
+double sweep_fraction() {
+  const std::uint64_t total = g_sweep.total.load(std::memory_order_relaxed);
+  if (total == 0) return 0.0;
+  const double fraction =
+      static_cast<double>(g_sweep.done.load(std::memory_order_relaxed)) /
+      static_cast<double>(total);
+  return fraction < 0.0 ? 0.0 : (fraction > 1.0 ? 1.0 : fraction);
+}
+
+std::int64_t sweep_result_count() {
+  return static_cast<std::int64_t>(g_sweep.points.size());
+}
+
+std::int32_t sweep_best_index() {
+  return g_sweep.report.has_best ? static_cast<std::int32_t>(g_sweep.report.best) : -1;
+}
+
+bool sweep_entry_at(std::int64_t index, SweepEntry* out_entry) {
+  if (out_entry == nullptr || index < 0 ||
+      static_cast<std::size_t>(index) >= g_sweep.points.size()) {
+    return false;
+  }
+  const xylovane::SweepPoint& point = g_sweep.points[static_cast<std::size_t>(index)];
+  out_entry->fast = static_cast<std::int32_t>(point.fast);
+  out_entry->slow = static_cast<std::int32_t>(point.slow);
+  out_entry->status = static_cast<std::int32_t>(point.status);
+  out_entry->skipped = point.skipped ? 1 : 0;
+  out_entry->cancelled = point.cancelled ? 1 : 0;
+  out_entry->fills = static_cast<std::int64_t>(point.metrics.fills);
+  out_entry->sharpe = point.metrics.sharpe;
+  out_entry->total_return = point.metrics.total_return;
+  out_entry->max_drawdown = point.metrics.max_drawdown;
+  out_entry->stability = point.stability;
+  out_entry->deflated_sharpe =
+      static_cast<std::int32_t>(index) == sweep_best_index() ? g_sweep.best_deflated_sharpe
+                                                             : 0.0;
+  return true;
+}
+
+const char* sweep_error() {
+  return g_sweep.error.empty() ? "" : g_sweep.error.c_str();
+}
+
+const double* sweep_best_equity_curve(std::int64_t* count_out) {
+  if (count_out != nullptr) {
+    *count_out = static_cast<std::int64_t>(g_sweep.best_curve.size());
+  }
+  return g_sweep.best_curve.data();
+}
+
 // ------------------------------------------------------------ diagnostics --
+
 const char* last_error_message() { return t_last_error.c_str(); }
 
 #ifndef XYLOVANE_PROJECT_VERSION

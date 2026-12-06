@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(xylovane
-  VERSION 0.2.0
+  VERSION 0.3.0
   DESCRIPTION "Xylovane: cache-local quantitative backtesting engine"
   LANGUAGES CXX)
 
@@ -89,7 +89,11 @@ add_library(xylovane STATIC
   src/engine.cpp
   src/indicators.cpp
   src/portfolio.cpp
+  src/strategy_ast.cpp
+  src/sweep.cpp
+  src/validation.cpp
   src/synthetic.cpp
+  src/thread_pool.cpp
 )
 add_library(xylovane::xylovane ALIAS xylovane)
 
@@ -169,6 +173,10 @@ if(XYLOVANE_BUILD_TESTS)
     tests/test_indicators.cpp
     tests/test_portfolio.cpp
     tests/test_engine.cpp
+    tests/test_thread_pool.cpp
+    tests/test_strategy_ast.cpp
+    tests/test_sweep.cpp
+    tests/test_validation.cpp
   )
   target_link_libraries(xylovane_tests PRIVATE xylovane xylovane_build_flags)
   add_test(NAME xylovane_tests COMMAND xylovane_tests)

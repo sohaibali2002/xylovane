@@ -41,7 +41,7 @@ ctest --test-dir build --output-on-failure
 The suite prints one `PASS` line per case; a clean run ends with
 
 ```
-27052 checks · 0 failed cases · 0 failed checks
+35276 checks · 0 failed cases · 0 failed checks
 ```
 
 Two stricter configurations are worth running before pushing a change that
@@ -56,7 +56,7 @@ cmake --build build-asan -j && ./build-asan/xylovane_tests
 ```
 
 Both were run on Linux x86_64 (GCC 13): compile clean with `-Werror`, and
-27,052 checks pass under ASan + UBSan. Keep the sanitizer build in
+35,276 checks pass under ASan + UBSan. Keep the sanitizer build in
 `RelWithDebInfo`; the sanitizers need line information to be useful.
 
 ## Run one test case

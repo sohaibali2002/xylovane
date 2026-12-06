@@ -18,11 +18,11 @@
 #include "xylovane/synthetic.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <functional>
-#include <thread>
+
+#include "xylovane/thread_pool.hpp"
 #include <vector>
 
 #include "xylovane/data_store.hpp"
@@ -45,6 +45,13 @@ std::uint32_t hardware_threads() noexcept {
 // Runs `fn(chunk)` for every chunk index. The calling thread participates, so
 // a single-threaded host never pays for thread creation. Phase 5 replaces this
 // dispatcher with the core-pinned work-stealing pool.
+// Fan a fixed chunk count out over the pool.
+//
+// v0.2 spawned threads here; a 4 ms generation of 200k rows paid more for
+// thread creation than for the work. The pool is persistent, so this is now a
+// submit-and-wait. `threads` still means "lanes": 1 runs inline, and fewer
+// lanes than cores picks a cached smaller pool, so a measurement with
+// `--threads 2` is not quietly spread across eight workers.
 void parallel_chunks(std::uint32_t chunks, std::uint32_t threads,
                      const std::function<void(std::uint32_t)>& fn) {
   if (chunks == 0) return;
@@ -52,20 +59,7 @@ void parallel_chunks(std::uint32_t chunks, std::uint32_t threads,
     for (std::uint32_t c = 0; c < chunks; ++c) fn(c);
     return;
   }
-  std::atomic<std::uint32_t> next{0};
-  const auto worker = [&]() {
-    for (;;) {
-      const std::uint32_t c = next.fetch_add(1, std::memory_order_relaxed);
-      if (c >= chunks) return;
-      fn(c);
-    }
-  };
-  const std::uint32_t helpers = std::min<std::uint32_t>(threads, chunks) - 1;
-  std::vector<std::thread> pool;
-  pool.reserve(helpers);
-  for (std::uint32_t t = 0; t < helpers; ++t) pool.emplace_back(worker);
-  worker();
-  for (auto& thread : pool) thread.join();
+  pool_for(threads).parallel_for(chunks, fn);
 }
 
 // Round to the instrument's tick grid. Applied to every emitted price so the

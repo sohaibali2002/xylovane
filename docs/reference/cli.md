@@ -21,6 +21,13 @@ xylovane_cli - storage, generation and execution judge
                   [--jitter-us N] [--slippage-bps F]
                   [--taker-fee-bps F] [--maker-fee-bps F]
                   [--cash F] [--seed N]
+  sweep <path> [--fast A:B:S] [--slow A:B:S] [--alloc F]
+               [--threads N] [--long-only] [--trials N]
+               [--mc-paths N] [--top N] [--cash F]
+               [--slippage-bps F] [--taker-fee-bps F] [--seed N]
+  walk-forward <path> --train ROWS [--holdout ROWS] [--step ROWS]
+               [--fast A:B:S] [--slow A:B:S] [--threads N] [--long-only]
+               [--slippage-bps F] [--taker-fee-bps F]
 ```
 
 ## Exit codes
@@ -161,6 +168,13 @@ xylovane_cli backtest <path> [--strategy ema_cross|mean_reversion]
                        [--jitter-us N] [--slippage-bps F]
                        [--taker-fee-bps F] [--maker-fee-bps F]
                        [--cash F] [--seed N]
+  sweep <path> [--fast A:B:S] [--slow A:B:S] [--alloc F]
+               [--threads N] [--long-only] [--trials N]
+               [--mc-paths N] [--top N] [--cash F]
+               [--slippage-bps F] [--taker-fee-bps F] [--seed N]
+  walk-forward <path> --train ROWS [--holdout ROWS] [--step ROWS]
+               [--fast A:B:S] [--slow A:B:S] [--threads N] [--long-only]
+               [--slippage-bps F] [--taker-fee-bps F]
 ```
 
 Maps a dataset, picks the run mode from its schema (a close column means bars,
@@ -204,3 +218,60 @@ invariants: 0 violations
 how to choose the knobs, is in
 [how-to/backtest.md](../how-to/backtest.md); the definitions are in the
 [portfolio reference](portfolio-and-metrics.md).
+
+## `sweep`
+
+Runs every EMA fast/slow pair on the grid through the AST strategy, prints the
+best pair with its metrics and stability, validates it (deflated Sharpe against
+the grid size, block bootstrap of drawdown), and lists the top `--top` cells.
+Grid axes are `first:last:step`; defaults are `4:20:4` and `24:60:6`.
+
+```
+$ ./build/xylovane_cli sweep /tmp/bars.xylovane --fast 4:20:4 --slow 24:60:6 --mc-paths 300
+sweep: 35 combinations on 16 threads ...
+dataset    : /tmp/bars.xylovane (bars, 200000 events)
+grid       : fast 4..20 step 4 x slow 24..60 step 6 = 35
+runtime    : 35 backtested in 0.05 s (689.2 runs/s)
+invariants : 0 violations
+
+best       : fast 12 slow 24
+  equity   : 1000000.00 -> 977547.58 (-2.245 %)
+  risk     : sharpe -0.017, sortino -0.024, max drawdown 23.723 %
+  trades   : 7508 fills, win rate 32.61 %, profit factor 0.994
+  stability: 1.00 (neighbour support; heuristic, not a probability)
+  deflated : sharpe -0.000 per sample, DSR 0.016 against 35 trials (expected max 0.005)
+  bootstrap: max drawdown p50 21.42 %, p95 37.70 %, p99 45.45 % (300 paths)
+             terminal return p05 -30.64 %, p50 -1.86 %, p95 40.08 %
+```
+
+`--trials` defaults to the number of combinations actually run; that number is
+what the deflated Sharpe deflates by. A `DSR` near zero is the expected result
+for a demo strategy with no edge, and it is printed next to the Sharpe so the
+best-of-grid figure cannot be read as one. Exit code `130` means the sweep was
+cancelled before finishing.
+
+## `walk-forward`
+
+Optimises the grid on each in-sample window and trades the next holdout window
+with the winning pair. `--train` is required; `--step` defaults to `--train`,
+`--holdout` to `--step`.
+
+```
+$ ./build/xylovane_cli walk-forward /tmp/bars.xylovane --train 40000 --holdout 20000 \
+      --fast 4:12:4 --slow 24:48:8
+windows    : 4, 52 backtests in 0.11 s
+
+  train                test                 fast slow  in-sharpe  oos-return %  oos-dd %
+  [     0,  40000)  [ 40000,  60000)     4   40      0.991       -5.532     5.946
+  [ 40000,  80000)  [ 80000, 100000)     4   24     -2.162       +4.150     6.074
+  [ 80000, 120000)  [120000, 140000)     4   32      3.640       -8.169     9.141
+  [120000, 160000)  [160000, 180000)    12   24     -2.902       +1.257     5.646
+
+out-of-sample: compounded -8.513 %, mean sharpe -1.694, 2/4 profitable windows
+note         : this is one path through one synthetic market model; it is not evidence of an edge
+```
+
+The compounded out-of-sample figure is the only forward-looking number in the
+report, and it is one path through a synthetic model: negative is a normal
+result, and positive is not evidence of an edge. `in-sharpe` is the selection-
+biased figure the optimiser saw; it is printed to be compared with, not trusted.

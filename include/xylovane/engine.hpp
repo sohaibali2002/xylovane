@@ -32,6 +32,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -43,6 +44,19 @@
 namespace xylovane {
 
 enum class RunMode : std::uint8_t { bars = 0, ticks = 1 };
+
+// A contiguous slice of a dataset, in rows. `end == 0` means "to the end", so
+// the default value runs everything. Walk-forward uses this to run one window
+// at a time without copying a single price.
+struct RunRange {
+  std::uint64_t begin = 0;
+  std::uint64_t end = 0;  // exclusive; 0 = dataset end
+
+  [[nodiscard]] constexpr std::uint64_t resolve(std::uint64_t rows) const noexcept {
+    const std::uint64_t last = end == 0 ? rows : (end < rows ? end : rows);
+    return last;
+  }
+};
 
 // Event delivered to the strategy. One flat POD so the loop touches a single
 // cache line per bar/tick.
@@ -136,6 +150,17 @@ struct BacktestResult {
 
   double wall_seconds = 0.0;
   double events_per_second = 0.0;
+
+  // The marked equity curve and its engine-clock timestamps, one entry per
+  // event in the run. These point into the run's arena, which is why they are
+  // only filled for a run that used a caller-supplied arena
+  // (run_bars_in_arena) - a curve owned by a completed local run would dangle.
+  // A sweep keeps one arena per worker alive, so validation can read the curve
+  // without copying it.
+  std::span<const double> equity_curve{};
+  std::span<const std::int64_t> equity_timestamps{};
+  std::uint64_t range_begin = 0;  // first row of the run, for windowed runs
+  std::uint64_t range_end = 0;    // one past the last row
 
   // Any breach of the execution invariants (a fill earlier than the order's
   // arrival time, a non-positive fill size, a fill through its limit price).
@@ -310,7 +335,9 @@ namespace detail {
 
 template <class Strategy>
 [[nodiscard]] BacktestResult run(const MappedDataset& dataset, Strategy& strategy,
-                                 const ExecutionConfig& config, RunMode mode) {
+                                 const ExecutionConfig& config, RunMode mode,
+                                 RunRange range = RunRange{},
+                                 ArenaAllocator* external_arena = nullptr) {
   static_assert(StrategyConcept<Strategy>,
                 "a strategy must provide on_start, on_event and on_finish");
 
@@ -322,12 +349,23 @@ template <class Strategy>
     result.status = RunStatus::empty_dataset;
     return result;
   }
-  const std::size_t count = static_cast<std::size_t>(rows);
+  // A windowed run keeps absolute row indices for the strategy (indicators are
+  // computed over the whole dataset once) while its own buffers are sized for
+  // the window only.
+  const std::uint64_t last = range.resolve(rows);
+  const std::uint64_t first = range.begin < last ? range.begin : last;
+  const std::size_t count = static_cast<std::size_t>(last - first);
+  if (count == 0) {
+    result.status = RunStatus::empty_dataset;
+    return result;
+  }
+  result.range_begin = first;
+  result.range_end = last;
 
   // Columns are located by role, not by position: the schema is validated at
   // open time and a bar file is (ts, open, high, low, close, volume) while a
   // tick file is (ts, price, size, side, type, seq).
-  const std::span<const std::int64_t> ts =
+  std::span<const std::int64_t> ts =
       dataset.column_by_role<std::int64_t>(ColumnRole::timestamp);
   std::span<const double> close;
   std::span<const double> high;
@@ -344,8 +382,8 @@ template <class Strategy>
     high = dataset.column_by_role<double>(ColumnRole::price, 1);
     low = dataset.column_by_role<double>(ColumnRole::price, 2);
     close = dataset.column_by_role<double>(ColumnRole::price, 3);
-    if (open.size() != count || high.size() != count || low.size() != count ||
-        close.size() != count || volume.size() != count) {
+    if (open.size() != rows || high.size() != rows || low.size() != rows ||
+        close.size() != rows || volume.size() != rows) {
       result.status = RunStatus::unknown_schema;
       return result;
     }
@@ -354,16 +392,31 @@ template <class Strategy>
     tick_size = dataset.column_by_role<double>(ColumnRole::volume, 0);
     tick_side = dataset.column_by_role<std::int8_t>(ColumnRole::side, 0);
     tick_type = dataset.column_by_role<std::uint8_t>(ColumnRole::flag, 0);
-    if (close.size() != count || tick_size.size() != count ||
-        tick_side.size() != count || tick_type.size() != count) {
+    if (close.size() != rows || tick_size.size() != rows ||
+        tick_side.size() != rows || tick_type.size() != rows) {
       result.status = RunStatus::unknown_schema;
       return result;
     }
   }
-  if (ts.size() != count) {
+  if (ts.size() != rows) {
     result.status = RunStatus::unknown_schema;
     return result;
   }
+
+  // The window is a view, not a copy: every column is sliced to the same rows
+  // the loop covers, and the strategy still sees absolute row indices.
+  const auto window = [first, count](auto full) {
+    return full.subspan(static_cast<std::size_t>(first), count);
+  };
+  ts = window(ts);
+  close = window(close);
+  open = window(open);
+  high = window(high);
+  low = window(low);
+  volume = window(volume);
+  tick_size = window(tick_size);
+  tick_side = window(tick_side);
+  tick_type = window(tick_type);
 
   // Everything the run allocates comes from one block: the equity curve, the
   // timestamps that go with it, the order table, the latency samples and the
@@ -377,12 +430,27 @@ template <class Strategy>
   // Budget: 64 B per event (equity + stamps + two indicator columns with
   // headroom), the order table, the latency buffer and a 1 MiB margin. A run
   // that needs more sets ExecutionConfig::arena_bytes explicitly.
-  const std::size_t derived = count * 64u + order_slots * sizeof(OrderState) +
+  // Budget by the *dataset* size, not the window: a strategy computes its
+  // indicator columns over every row in on_start, so a 20k-row window of a
+  // 200k-row dataset still needs columns for 200k rows. Budgeting by `count`
+  // here silently starved the arena and left the strategy with no signals.
+  const std::size_t budget_rows = static_cast<std::size_t>(rows);
+  const std::size_t derived = budget_rows * 64u +
+                              order_slots * sizeof(OrderState) +
                               latency_capacity * sizeof(std::uint64_t) +
                               (std::size_t{1} << 20);
   const std::size_t arena_bytes = config.arena_bytes != 0 ? config.arena_bytes : derived;
-  ArenaAllocator arena(arena_bytes);
-  if (!arena.valid()) {
+  // A sweep hands in a per-worker arena so a thousand runs reuse one block.
+  // Everything the run allocates then lives until the caller's next reset();
+  // that is what makes the equity curve safe to read after the call.
+  std::optional<ArenaAllocator> owned;
+  if (external_arena == nullptr) {
+    owned.emplace(arena_bytes);
+  } else {
+    external_arena->reset();
+  }
+  ArenaAllocator& arena = external_arena != nullptr ? *external_arena : *owned;
+  if (!arena.valid() || (external_arena != nullptr && arena.capacity() < arena_bytes)) {
     result.status = RunStatus::out_of_memory;
     return result;
   }
@@ -408,13 +476,21 @@ template <class Strategy>
 
   StrategyContext context(dataset, arena, engine, mode);
   strategy.on_start(context);
+  // A strategy can decline to start (missing schema, arena exhausted). That is
+  // a failed run, not an empty one: report it instead of trading nothing.
+  if constexpr (requires { strategy.ready(); }) {
+    if (!strategy.ready()) {
+      result.status = RunStatus::unknown_schema;
+      return result;
+    }
+  }
 
   const auto started = std::chrono::steady_clock::now();
 
   for (std::size_t i = 0; i < count; ++i) {
     MarketEvent event;
     event.ts_ns = ts[i];
-    event.index = i;
+    event.index = first + i;
 
     if (mode == RunMode::bars) {
       event.kind = 0;
@@ -471,6 +547,13 @@ template <class Strategy>
       result.wall_seconds > 0.0 ? static_cast<double>(result.events) / result.wall_seconds
                                 : 0.0;
 
+  // Publish the curve only when it outlives this call. With a local arena the
+  // buffers die at return, and a span into them would be a dangling pointer.
+  if (external_arena != nullptr) {
+    result.equity_curve = std::span<const double>(equity.data(), count);
+    result.equity_timestamps = std::span<const std::int64_t>(stamps.data(), count);
+  }
+
   // Latency percentiles need the samples sorted; sort the writable buffer in
   // place before copying the summary out (it lives in this function's arena).
   const std::span<const std::uint64_t> samples = engine.latency_samples();
@@ -508,6 +591,59 @@ template <class Strategy>
                                        Strategy& strategy,
                                        const ExecutionConfig& config = {}) {
   return detail::run(dataset, strategy, config, RunMode::ticks);
+}
+
+// Windowed runs, used by walk-forward. Row indices seen by the strategy stay
+// absolute, so its indicator columns (computed once over the whole dataset)
+// line up with the window.
+template <class Strategy>
+[[nodiscard]] BacktestResult run_bars(const MappedDataset& dataset,
+                                       Strategy& strategy,
+                                       const ExecutionConfig& config,
+                                       RunRange range) {
+  return detail::run(dataset, strategy, config, RunMode::bars, range, nullptr);
+}
+
+template <class Strategy>
+[[nodiscard]] BacktestResult run_ticks(const MappedDataset& dataset,
+                                       Strategy& strategy,
+                                       const ExecutionConfig& config,
+                                       RunRange range) {
+  return detail::run(dataset, strategy, config, RunMode::ticks, range, nullptr);
+}
+
+// Runs that reuse a caller-owned arena. The arena is reset first; it must be at
+// least `execution_arena_bytes(rows, config)` for the window. In exchange,
+// BacktestResult::equity_curve and ::equity_timestamps stay valid until the
+// arena is reset again, which is what a sweep and the validation layer use
+// instead of copying the curve out of every run.
+[[nodiscard]] inline std::size_t execution_arena_bytes(std::uint64_t rows,
+                                                        const ExecutionConfig& config) {
+  const std::size_t order_slots = config.order_slots;
+  const std::size_t latency_capacity =
+      config.latency_sample_capacity < ExecutionEngine::kMaxLatencySamples
+          ? config.latency_sample_capacity
+          : ExecutionEngine::kMaxLatencySamples;
+  return rows * 64u + order_slots * sizeof(OrderState) +
+         latency_capacity * sizeof(std::uint64_t) + (std::size_t{1} << 20);
+}
+
+template <class Strategy>
+[[nodiscard]] BacktestResult run_bars_in_arena(const MappedDataset& dataset,
+                                                Strategy& strategy,
+                                                const ExecutionConfig& config,
+                                                ArenaAllocator& arena,
+                                                RunRange range = RunRange{}) {
+  return detail::run(dataset, strategy, config, RunMode::bars, range, &arena);
+}
+
+template <class Strategy>
+[[nodiscard]] BacktestResult run_ticks_in_arena(const MappedDataset& dataset,
+                                                 Strategy& strategy,
+                                                 const ExecutionConfig& config,
+                                                 ArenaAllocator& arena,
+                                                 RunRange range = RunRange{}) {
+  return detail::run(dataset, strategy, config, RunMode::ticks, range, &arena);
 }
 
 }  // namespace xylovane

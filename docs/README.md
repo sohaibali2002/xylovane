@@ -3,8 +3,9 @@
 Xylovane is a C++23 engine for quantitative backtesting, built for Apple Silicon
 and driven from Swift. This directory documents what the code does today: the
 memory-mapped data layer, the synthetic market generator, the SIMD indicator
-kernels, the execution and portfolio engine, the CLI judge and the Swift interop
-boundary.
+kernels, the execution and portfolio engine, the work-stealing pool, sweep and
+walk-forward tools, the statistical validation layer, the CLI judge and the Swift
+interop boundary.
 
 ## Read in this order
 
@@ -13,6 +14,7 @@ boundary.
 | [tutorials/quickstart.md](tutorials/quickstart.md) | Tutorial | How do I build it and get a dataset in five minutes? |
 | [how-to/build-and-test.md](how-to/build-and-test.md) | How-to | Which build options exist, and how do I verify a change? |
 | [how-to/backtest.md](how-to/backtest.md) | How-to | How do I run a backtest and read every line of the report? |
+| [how-to/sweep-and-validate.md](how-to/sweep-and-validate.md) | How-to | How do I sweep parameters and read the statistics honestly? |
 | [how-to/write-a-strategy.md](how-to/write-a-strategy.md) | How-to | How do I implement and run my own strategy? |
 | [how-to/use-from-swift.md](how-to/use-from-swift.md) | How-to | How does a SwiftUI app open a dataset? |
 | [reference/cli.md](reference/cli.md) | Reference | Every `xylovane_cli` command, option and exit code |
@@ -20,6 +22,10 @@ boundary.
 | [reference/engine-api.md](reference/engine-api.md) | Reference | Config, events, strategy interface, orders, run loops |
 | [reference/indicators.md](reference/indicators.md) | Reference | Indicator formulas, warm-up rules, numerics |
 | [reference/portfolio-and-metrics.md](reference/portfolio-and-metrics.md) | Reference | Accounting equations and every metric definition |
+| [reference/thread-pool.md](reference/thread-pool.md) | Reference | The work-stealing pool: guarantees, cancellation, cost |
+| [reference/strategy-ast.md](reference/strategy-ast.md) | Reference | The flat strategy program and its rule semantics |
+| [reference/sweep-and-walk-forward.md](reference/sweep-and-walk-forward.md) | Reference | Grid sweeps, stability, walk-forward windows |
+| [reference/validation.md](reference/validation.md) | Reference | Deflated Sharpe, block bootstrap, what they do not prove |
 | [reference/file-format.md](reference/file-format.md) | Reference | The on-disk byte layout, field by field |
 | [reference/bridge-c-api.md](reference/bridge-c-api.md) | Reference | The C++ functions Swift imports from `libxylovane_bridge` |
 | [explanation/architecture.md](explanation/architecture.md) | Explanation | Why the store looks like this, and what is still missing |
@@ -43,7 +49,7 @@ reference table.
   *bridge* (the `libxylovane_bridge` shim Swift calls), *CLI judge*
   (`xylovane_cli`), *engine clock* (exchange timestamp plus feed latency),
   *fill* (one execution slice, of which an order may have several).
-- Versions: the C++ project version is `0.2.0`; the on-disk format version is
+- Versions: the C++ project version is `0.3.0`; the on-disk format version is
   `1`. Both are recorded in `CHANGELOG.md` when they change.
 
 ## Generated versus hand-written

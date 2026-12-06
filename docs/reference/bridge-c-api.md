@@ -102,7 +102,29 @@ often as it likes.
 | Function | Notes |
 |---|---|
 | `const char* last_error_message()` | Thread-local; valid until the next call on the same thread |
-| `const char* bridge_version()` | Version string, e.g. `xylovane-bridge 0.2.0 (format v1)`; the number comes from `PROJECT_VERSION` in `CMakeLists.txt`, so it cannot drift |
+| `const char* bridge_version()` | Version string, e.g. `xylovane-bridge 0.3.0 (format v1)`; the number comes from `PROJECT_VERSION` in `CMakeLists.txt`, so it cannot drift |
+
+## Backtests, validation and sweeps
+
+Phase 6 adds an async sweep path to the boundary. One backtest is synchronous
+(milliseconds); a grid sweep runs on its own thread so the UI never blocks.
+
+| Function | Contract |
+|---|---|
+| `backtest_run(handle, BacktestConfig*, BacktestSummary*)` | Blocking EMA-cross run. Curve then readable through the pointers below. |
+| `backtest_equity_curve(int64*)`, `backtest_equity_timestamps(int64*)` | Zero-copy pointers into the bridge's kept arena; valid until the next run or `close_dataset`. |
+| `backtest_validate(mc_paths, block_size, trials, ValidationSummary*)` | Deflated Sharpe (deflated by `trials`) and block bootstrap over the last run's curve. |
+| `sweep_start(handle, SweepConfig*)` | Starts the grid on a worker thread. Returns `invalid_argument` if a sweep is already running. |
+| `sweep_cancel()` | Requests cancellation; unfinished cells are flagged, the state becomes 4. |
+| `sweep_state()` | `0` idle, `1` running, `2` done, `3` failed, `4` cancelled. |
+| `sweep_done()`, `sweep_total()`, `sweep_fraction()` | Lock-free progress: completed combinations, planned combinations, ratio. |
+| `sweep_result_count()`, `sweep_entry_at(index, SweepEntry*)` | Per-cell results in grid order; `skipped`/`cancelled` flags are authoritative. |
+| `sweep_best_index()` | Index of the winning cell, or `-1`. |
+| `sweep_best_equity_curve(int64*)` | The winner's curve, run once more into a kept arena. |
+| `sweep_error()` | Empty string unless a sweep thread failed. |
+
+Pointers returned by `sweep_best_equity_curve` stay valid until the next
+`sweep_start`. `SweepEntry::deflated_sharpe` is filled for the best entry only.
 
 ## Linking
 

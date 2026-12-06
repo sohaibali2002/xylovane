@@ -4,14 +4,15 @@ Xylovane is a C++23 engine for quantitative backtesting, written for Apple
 Silicon (arm64 macOS) and built to be driven by a SwiftUI / Metal desktop front
 end through a C++ interoperability boundary.
 
-**Status: 0.2.0 — engine core.** What exists today is a memory-mapped columnar
-data store, a deterministic synthetic market generator, SIMD indicator kernels,
-an L1 execution engine with latency, fees and slippage, a double-entry portfolio
-ledger with metrics, a CLI that can run a backtest, and the C++ boundary Swift
-will call. There is no UI, no Swift package and no Apple Silicon measurement yet,
-and the market model is deliberately simple — see
+**Status: 0.3.0 — search and statistics.** On top of the 0.2.0 engine core there
+is now a persistent work-stealing pool, a flat strategy expression tree, grid
+sweeps and walk-forward over the pool, and a validation layer (deflated Sharpe,
+block bootstrap) that states how much of a result is selection. There is still
+no UI, no Swift package and no Apple Silicon measurement, and the market model is
+deliberately simple — see
 [docs/explanation/execution-model.md](docs/explanation/execution-model.md) for
-what is and is not simulated.
+what is and is not simulated. A grid's best Sharpe on this data is not evidence
+of an edge, and the CLI prints the deflated figure next to it for that reason.
 
 ## What works today
 
@@ -37,8 +38,18 @@ what is and is not simulated.
 - **Portfolio ledger.** Average-cost accounting, realized and unrealized P&L,
   cash, equity curve, drawdowns, CAGR, volatility, Sharpe, Sortino, Calmar,
   win rate and profit factor. Runs shorter than a year refuse to annualise.
+- **Work-stealing pool.** Persistent workers with a lock-free ring each, futex
+  parking when idle, exact completion counting and cancellation that drains.
+  Generation and every sweep share it.
+- **Strategy AST.** A 64-node flat expression program with four rule slots, so a
+  parameter sweep is a program copy rather than a new class.
+- **Sweeps and walk-forward.** Two-axis EMA grid search with per-worker arena
+  reuse, progress, cancellation and neighbourhood stability; rolling
+  in-sample/out-of-sample windows.
+- **Validation.** Deflated Sharpe ratio against the number of trials, circular
+  block bootstrap of drawdown and terminal return, reproducible from a seed.
 - **CLI judge** (`xylovane_cli`) for generating, inspecting, checksum-scanning,
-  benchmarking datasets and running `backtest` with one of two demo strategies.
+  benchmarking datasets, running `backtest` and running `sweep` / `walk-forward`.
 - **Swift bridge** (`libxylovane_bridge`) behind a header written for Swift 6
   C++ interop: no templates, no `std::string`, no `std::span`, no exceptions
   crossing the boundary.
@@ -154,13 +165,15 @@ Or run the binary directly for per-case output:
 ./build/xylovane_tests
 ```
 
-61 cases / 27,052 checks cover the format layout, CRC32C vectors, writer
+90 cases / 35,276 checks cover the format layout, CRC32C vectors, writer
 atomicity, open-time validation failures, mapping and column access, generator
 determinism and market invariants, indicator formulas against scalar
 references, arena and ring-buffer behaviour, order matching and latency,
-portfolio accounting identity and every reported metric. All pass on Linux
-x86_64 in a Release build; the suite is also kept green under `-Werror` and
-under AddressSanitizer + UndefinedBehaviorSanitizer (see
+portfolio accounting identity and every reported metric, thread-pool
+completeness and cancellation, AST node semantics, sweep coverage and
+thread-count determinism, walk-forward windows and the validation helpers. All
+pass on Linux x86_64 in a Release build; the suite is also kept green under
+`-Werror` and under AddressSanitizer + UndefinedBehaviorSanitizer (see
 [docs/how-to/build-and-test.md](docs/how-to/build-and-test.md)).
 
 ## Build targets
@@ -225,11 +238,12 @@ docs/                      tutorials, how-to, reference, explanation
 
 ## What is not here yet
 
-- A reusable thread pool: generation fans chunks out over `std::thread` for the
-  duration of one run (phase 5 refactor).
+
 - Any Metal/SwiftUI front end, and no `Package.swift` for one.
 - Multi-asset and multi-venue runs: the engine matches against one L1 book at a
   time and models no queue position or self-impact.
+- Cached indicator warm-up between sweep combinations: each combination
+  recomputes its series, which dominates a short-window sweep.
 - Apple Silicon measurements. The arm64 paths (`-mcpu=native`, Accelerate,
   NEON, ARM CRC32) are compile-guarded in `include/xylovane/platform.hpp` but
   have not been built or benchmarked on Apple hardware here.

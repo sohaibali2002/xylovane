@@ -135,6 +135,147 @@ XYLOVANE_BRIDGE_API std::uint64_t progress_total();
 XYLOVANE_BRIDGE_API std::int32_t progress_state();  // 0 idle, 1 running, 2 done, 3 failed
 XYLOVANE_BRIDGE_API double progress_fraction();
 
+// ------------------------------------------------- backtest and sweeps ----
+// Phase 6 surface. A single backtest is fast enough to run synchronously; a
+// grid sweep is not, so it runs on its own thread with lock-free progress and a
+// cancel flag the UI can hit at any time. Results are exposed as POD summaries
+// plus raw pointers into memory the bridge owns, so SwiftUI/Metal can chart a
+// curve without copying it.
+//
+// Lifetime: every pointer returned below stays valid until the next call that
+// replaces it (backtest_run, sweep_start, or close_dataset for column views).
+// Nothing here allocates on the caller's thread.
+
+struct BacktestConfig {
+  std::int32_t fast_period;   // EMA fast period, > 0
+  std::int32_t slow_period;   // EMA slow period, > fast_period
+  double allocation;          // fraction of equity deployed, (0, 1]
+  double initial_cash;
+  double slippage_bps;
+  double taker_fee_bps;
+  double maker_fee_bps;
+  std::int32_t allow_short;   // 0 or 1
+  std::int64_t latency_feed_ns;
+  std::int64_t latency_order_ns;
+  std::uint64_t seed;
+};
+
+// One flat struct instead of nesting xylovane::Metrics, because Swift imports
+// plain structs far more comfortably than C++ aggregates with bools.
+struct BacktestSummary {
+  std::int32_t status;          // xylovane::RunStatus (0 = ok)
+  std::int32_t annualised;      // 0/1
+  std::int32_t valid;           // 0/1 (metrics need at least two samples)
+  std::int32_t invariant_violations;
+  double initial_equity;
+  double final_equity;
+  double final_position;
+  double total_return;
+  double cagr;
+  double annualized_volatility;
+  double sharpe;
+  double sortino;
+  double calmar;
+  double max_drawdown;
+  double win_rate;
+  double profit_factor;
+  double fees_paid;
+  std::int64_t fills;
+  std::int64_t closing_fills;
+  std::int64_t orders_submitted;
+  std::int64_t events;
+  std::int64_t equity_samples;
+  double p50_latency_ns;
+  double p99_latency_ns;
+  double wall_seconds;
+};
+
+struct ValidationSummary {
+  std::int32_t valid;
+  std::int32_t trials;
+  std::int32_t paths;
+  double sharpe_per_sample;
+  double sharpe_annualized;
+  double deflated_sharpe;
+  double expected_max_sharpe;
+  double drawdown_p50;
+  double drawdown_p95;
+  double drawdown_p99;
+  double terminal_p05;
+  double terminal_p50;
+  double terminal_p95;
+};
+
+// Run one EMA-cross backtest over the open dataset. Blocking, expected to take
+// milliseconds to a couple of seconds. Fills `out_summary`; the equity curve is
+// then available through backtest_equity_curve.
+XYLOVANE_BRIDGE_API Status backtest_run(const DatasetHandle* handle,
+                                    const BacktestConfig* config,
+                                    BacktestSummary* out_summary);
+XYLOVANE_BRIDGE_API const double* backtest_equity_curve(std::int64_t* count_out);
+XYLOVANE_BRIDGE_API const std::int64_t* backtest_equity_timestamps(std::int64_t* count_out);
+
+// Statistical validation of the most recent backtest: deflated Sharpe (with
+// `trials` = grid size searched) and a circular block bootstrap. Blocking;
+// `mc_paths` is clamped to [1, 4096].
+XYLOVANE_BRIDGE_API Status backtest_validate(std::int32_t mc_paths,
+                                             std::int32_t block_size,
+                                             std::int32_t trials,
+                                             ValidationSummary* out_summary);
+
+struct SweepConfig {
+  std::int32_t fast_first;
+  std::int32_t fast_last;
+  std::int32_t fast_step;
+  std::int32_t slow_first;
+  std::int32_t slow_last;
+  std::int32_t slow_step;
+  std::int32_t threads;       // 0 = hardware concurrency
+  std::int32_t long_only;
+  std::int32_t max_combinations;  // 0 = all
+  double allocation;
+  double initial_cash;
+  double slippage_bps;
+  double taker_fee_bps;
+  double maker_fee_bps;
+  std::int64_t latency_feed_ns;
+  std::int64_t latency_order_ns;
+  std::uint64_t seed;
+};
+
+struct SweepEntry {
+  std::int32_t fast;
+  std::int32_t slow;
+  std::int32_t status;       // xylovane::RunStatus
+  std::int32_t skipped;
+  std::int32_t cancelled;
+  std::int64_t fills;
+  double sharpe;
+  double total_return;
+  double max_drawdown;
+  double stability;
+  double deflated_sharpe;    // filled for the best entry only, else 0
+};
+
+// Start a grid sweep on a worker thread. Returns invalid_argument when another
+// sweep is already running. Completion (any of done/failed/cancelled) sets the
+// state; results stay readable until the next sweep_start.
+XYLOVANE_BRIDGE_API Status sweep_start(const DatasetHandle* handle,
+                                   const SweepConfig* config);
+XYLOVANE_BRIDGE_API void sweep_cancel();
+XYLOVANE_BRIDGE_API std::int32_t sweep_state();     // 0 idle 1 running 2 done 3 failed 4 cancelled
+XYLOVANE_BRIDGE_API std::uint64_t sweep_done();
+XYLOVANE_BRIDGE_API std::uint64_t sweep_total();
+XYLOVANE_BRIDGE_API double sweep_fraction();
+XYLOVANE_BRIDGE_API std::int64_t sweep_result_count();
+XYLOVANE_BRIDGE_API std::int32_t sweep_best_index();  // -1 when there is none
+XYLOVANE_BRIDGE_API bool sweep_entry_at(std::int64_t index, SweepEntry* out_entry);
+XYLOVANE_BRIDGE_API const char* sweep_error();
+
+// Zero-copy equity curve of the best parameter pair, run once more after the
+// sweep into a buffer the bridge keeps. Empty until the sweep finishes.
+XYLOVANE_BRIDGE_API const double* sweep_best_equity_curve(std::int64_t* count_out);
+
 // ------------------------------------------------------------ diagnostics --
 XYLOVANE_BRIDGE_API const char* last_error_message();
 XYLOVANE_BRIDGE_API const char* bridge_version();
